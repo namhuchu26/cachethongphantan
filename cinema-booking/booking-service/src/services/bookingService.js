@@ -1,10 +1,12 @@
 // Thanh toán, Vé của tôi (F2), hủy vé (F5).
 const { pool, tx } = require('../infra/db');
-const { publishPayment, publishRefund } = require('../infra/mq');
+const { redis } = require('../infra/redis');
+const outbox = require('./outbox');
 const config = require('../config');
+const { getSettings } = require('./settings');
 const { HttpError } = require('../errors');
 const { getShowtime, seatLabel, seatPrice, seatLock, assertBookable } = require('./catalogService');
-const { getHold, dropHold } = require('./holdService');
+const { getHold } = require('./holdService');
 const { qrText, qrSvg } = require('./ticketService');
 
 function toDto(b, tickets = []) {
@@ -47,33 +49,41 @@ async function createBooking(user, holdToken, idempotencyKey) {
   const seatIds = frozen.seatIds;
 
   // Ghế vẫn thuộc về mình? Nếu đúng thì gia hạn để không hết hạn khi Worker đang xử lý.
-  const stillMine = await seatLock.verifyAndExtend(
-    hold.showtimeId, seatIds, `${user.id}:${holdToken}`, config.paymentExtendSeconds);
+  const { payExtend } = await getSettings();
+  const stillMine = await seatLock.verifyAndExtend(hold.showtimeId, seatIds, `${user.id}:${holdToken}`, payExtend);
   if (!stillMine) throw new HttpError(409, 'Hết thời gian giữ ghế, vui lòng chọn lại');
 
   const total = seatIds.reduce((sum, id) => sum + seatPrice(st, st.seatById.get(id)), 0);
-  const ins = await pool.query(
-    `INSERT INTO bookings (user_id, showtime_id, seat_ids, hold_token, total, idempotency_key, served_by)
-     VALUES ($1, $2, $3, $4, $5, $6, $7)
-     ON CONFLICT (idempotency_key) DO NOTHING RETURNING *`,
-    [user.id, hold.showtimeId, seatIds, holdToken, total, idempotencyKey, config.serverName]);
-  if (ins.rowCount === 0) {
+  // Hạng mục 1: đơn + job outbox trong CÙNG một transaction → có đơn là chắc chắn có job
+  const created = await tx(async (c) => {
+    const ins = await c.query(
+      `INSERT INTO bookings (user_id, showtime_id, seat_ids, fence_tokens, hold_token, total, idempotency_key, served_by)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+       ON CONFLICT (idempotency_key) DO NOTHING RETURNING *`,
+      [user.id, hold.showtimeId, seatIds, frozen.fences, holdToken, total, idempotencyKey, config.serverName]);
+    if (ins.rowCount === 0) return null;
+    const booking = ins.rows[0];
+    const job = {
+      bookingId: booking.id, userId: user.id, showtimeId: hold.showtimeId, seatIds, holdToken,
+      fenceTokens: frozen.fences,                       // hạng mục 3: Worker dùng để ghi vé có kiểm tra
+    };
+    return { booking, entry: await outbox.enqueue(c, 'payments', booking.id, job) };
+  });
+  if (!created) {
     // Hai request cùng key đến gần như đồng thời: request kia đã tạo đơn trước
     return { booking: toDto(await findByIdempotencyKey(idempotencyKey)), duplicate: true };
   }
-  const booking = ins.rows[0];
 
-  try {
-    await publishPayment({
-      bookingId: booking.id, userId: user.id, showtimeId: hold.showtimeId, seatIds, holdToken,
-    });
-  } catch (err) {
-    await pool.query(`UPDATE bookings SET status = 'FAILED', error = $2, updated_at = now() WHERE id = $1`,
-      [booking.id, 'Không gửi được vào hàng đợi']);
-    await dropHold({ ...hold, seatIds }).catch(() => {});
-    throw new HttpError(503, 'Hệ thống thanh toán đang bận, thử lại sau');
+  // Demo hạng mục 1: "sập" ngay sau khi commit, TRƯỚC khi gửi RabbitMQ (chỉ khi ALLOW_CHAOS=1).
+  // GETDEL nguyên tử → đúng một bản sập, đúng một lần cho mỗi lần bấm nút trên trang Vận hành.
+  if (config.allowChaos && await redis.getdel('chaos:crash_after_insert')) {
+    console.error(`[${config.serverName}] CHAOS: sập ngay sau khi ghi đơn ${created.booking.id}, chưa gửi RabbitMQ`);
+    process.exit(1);
   }
-  return { booking: toDto(booking), duplicate: false };
+
+  // Đường nhanh: gửi ngay. Lỗi cũng không sao – relay của bất kỳ bản nào sẽ gửi lại.
+  await outbox.publishNow(created.entry);
+  return { booking: toDto(created.booking), duplicate: false };
 }
 
 /** Thông tin đơn kèm phim, suất, ghế; withQr = kèm mã QR cho từng vé còn hiệu lực */
@@ -178,9 +188,11 @@ async function cancelBooking(bookingId, actor, { enforceDeadline, reason }) {
       `INSERT INTO refunds (booking_id, amount, requested_by) VALUES ($1, $2, $3)
        ON CONFLICT (booking_id) DO UPDATE SET status = 'PENDING', error = NULL, updated_at = now()`,
       [b.id, b.total, actor.id]);
-    return { booking: b, already: false };
+    // Hạng mục 1: job hoàn tiền cũng đi qua outbox (cùng transaction với CANCELLING)
+    const entry = await outbox.enqueue(c, 'refunds', `refund-${b.id}`, { bookingId: b.id, showtimeId: b.showtime_id });
+    return { booking: b, already: false, entry };
   });
-  if (!result.already) await publishRefund({ bookingId, showtimeId: result.booking.showtime_id });
+  if (!result.already) await outbox.publishNow(result.entry);
   return { id: bookingId, status: 'CANCELLING', already: result.already };
 }
 

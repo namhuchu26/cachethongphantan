@@ -48,7 +48,17 @@ async function getStats() {
     startedAt: alive.get(name)?.startedAt ?? null,
   }));
 
-  const [holdOk, holdConflict] = await redis.mget('stats:hold_ok', 'stats:hold_conflict');
+  // Hạng mục 4: payment-worker và expiry-listener (mỗi loại 2 bản) cũng ghi nhịp tim node:{tên}
+  const nodeKeys = await scanKeys('node:*');
+  const nodes = nodeKeys.length
+    ? (await redis.mget(nodeKeys)).filter(Boolean).map((v) => JSON.parse(v)).sort((a, b) => a.name.localeCompare(b.name))
+    : [];
+  const leader = await redis.get('leader:expiry');
+
+  const [holdOk, holdConflict, rateLimited, relayed, reconciled] = await redis.mget(
+    'stats:hold_ok', 'stats:hold_conflict', 'stats:rate_limited', 'stats:outbox_relayed', 'stats:reconciled');
+  const outbox = (await pool.query(
+    'SELECT count(*)::int AS n FROM outbox WHERE published_at IS NULL')).rows[0].n;
   const byStatus = Object.fromEntries((await pool.query(
     'SELECT status, count(*)::int AS n FROM bookings GROUP BY status')).rows.map((r) => [r.status, r.n]));
   const tickets = (await pool.query(`SELECT count(*)::int AS n FROM tickets WHERE status = 'VALID'`)).rows[0].n;
@@ -59,7 +69,11 @@ async function getStats() {
     answeredBy: config.serverName,
     settings: await getSettings(),
     servers,
-    holds: { ok: Number(holdOk || 0), conflicts: Number(holdConflict || 0) },
+    nodes: nodes.map((n) => ({ ...n, leader: n.kind === 'listener' && n.name === leader })),
+    holds: { ok: Number(holdOk || 0), conflicts: Number(holdConflict || 0), rateLimited: Number(rateLimited || 0) },
+    outbox: { unpublished: outbox, relayed: Number(relayed || 0) },
+    reconciled: Number(reconciled || 0),
+    chaosAllowed: config.allowChaos,
     bookings: {
       pending: byStatus.PENDING || 0, paid: byStatus.PAID || 0, failed: byStatus.FAILED || 0,
       cancelling: byStatus.CANCELLING || 0, cancelled: byStatus.CANCELLED || 0, refundFailed: byStatus.REFUND_FAILED || 0,
@@ -77,6 +91,12 @@ async function resetShowtime(showtimeId) {
   if (seatKeys.length) await redis.del(...seatKeys);
   const holdKeys = holds.flatMap((h) => [`hold:${h.hold_token}`, `hold:${h.hold_token}:seats`]);
   if (holdKeys.length) await redis.del(...holdKeys);
+  // Lượt giữ đang mở của mọi người cho suất này. KHÔNG xóa fence:* – fencing token chỉ được tăng.
+  const userHolds = await scanKeys(`userhold:${showtimeId}:*`);
+  if (userHolds.length) await redis.del(...userHolds);
+  // Ghế của suất này không cần quét đối chiếu nữa (đã báo seats_reset cho mọi trình duyệt)
+  const known = seatKeys.map((k) => k.slice('seat:'.length));
+  for (let i = 0; i < known.length; i += 500) await redis.srem('expiry:known', ...known.slice(i, i + 500));
   await redis.del('stats:hold_ok', 'stats:hold_conflict');
   realtime.toShowtime(showtimeId, 'seats_reset', {});
   return { clearedSeatKeys: seatKeys.length };

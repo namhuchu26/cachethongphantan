@@ -6,17 +6,18 @@
 // nên khóa tài khoản / đổi vai / đổi mật khẩu có hiệu lực tức thì trên mọi bản.
 const jwt = require('jsonwebtoken');
 const config = require('../config');
-const { redis } = require('../infra/redis');
+const { redis, redisNowMs } = require('../infra/redis');
 const { HttpError } = require('../errors');
 
 const revokedKey = (userId) => `revoked_before:${userId}`;
 
 // iat chuẩn của JWT chỉ tính theo giây: token phát ra trong cùng giây với lúc thu hồi sẽ
 // không phân biệt được trước/sau. Vì vậy thêm iatMs (mili giây).
-// Lưu ý phân tán: so sánh này dựa trên đồng hồ của các bản Booking – lệch đồng hồ giữa các máy
-// làm mốc thu hồi kém chính xác (xem hạng mục 4: đồng hồ chung).
-function signAccessToken(user) {
-  return jwt.sign({ sub: user.id, role: user.role, name: user.full_name, iatMs: Date.now() }, config.jwtSecret,
+// Hạng mục 4: cả iatMs lẫn mốc thu hồi đều lấy giờ của Redis (đồng hồ chung). Nếu dùng đồng hồ
+// từng bản Booking, máy chạy chậm 3 giây sẽ phát token "có vẻ cũ hơn" mốc thu hồi → bị từ chối oan,
+// còn máy chạy nhanh phát token vượt qua được mốc thu hồi vừa đặt.
+async function signAccessToken(user) {
+  return jwt.sign({ sub: user.id, role: user.role, name: user.full_name, iatMs: await redisNowMs() }, config.jwtSecret,
     { expiresIn: config.accessTokenTtl });
 }
 
@@ -73,7 +74,7 @@ const requireRole = (...roles) => (req, _res, next) => {
 /** Thu hồi mọi access token đã phát cho người dùng (có hiệu lực ngay trên mọi bản Booking) */
 async function revokeAccessTokens(userId) {
   // Lưu đủ lâu hơn thời gian sống của access token
-  await redis.set(revokedKey(userId), String(Date.now()), 'EX', 24 * 3600);
+  await redis.set(revokedKey(userId), String(await redisNowMs()), 'EX', 24 * 3600);
 }
 
 module.exports = { signAccessToken, verifyAccessToken, requireUser, optionalUser, requireRole, revokeAccessTokens };

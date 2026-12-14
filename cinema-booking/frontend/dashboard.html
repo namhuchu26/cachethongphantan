@@ -16,6 +16,9 @@
   <div class="panel-title"><h3>Booking Server</h3><span class="faint small">Thử <code>docker stop booking-2</code> → thẻ chuyển đỏ sau tối đa 6 giây · bật lại: <code>docker start booking-2</code></span></div>
   <div class="cards" id="servers"></div>
 
+  <div class="panel-title"><h3>Payment Worker &amp; Expiry Listener</h3><span class="faint small">Mỗi loại 2 bản · listener bầu leader bằng lease trên Redis (★ = leader) · thử <code>docker kill</code> leader → bản kia lên thay sau ≤ 10 giây</span></div>
+  <div class="cards" id="nodes"></div>
+
   <section class="panel">
     <div class="panel-title"><h3>Điều khiển demo</h3></div>
     <div class="row" style="gap:28px">
@@ -24,6 +27,15 @@
         <span class="muted">Thời gian giữ ghế</span>
         <input id="ttl" type="number" min="10" max="3600" style="width:90px"> <span class="muted">giây</span>
         <button class="secondary small" id="saveTtl">Lưu</button>
+      </div>
+      <label class="switch"><input type="checkbox" id="fencing"><span class="track"></span><span id="fencingText">Ghim khóa + fencing</span></label>
+      <div class="row">
+        <span class="muted">Gia hạn khi thanh toán</span>
+        <input id="payExtend" type="number" min="5" max="600" style="width:80px"> <span class="muted">giây</span>
+        <button class="secondary small" id="savePayExtend">Lưu</button>
+      </div>
+      <div class="row">
+        <button class="danger small" id="chaos" title="Bản Booking nhận đơn kế tiếp sẽ thoát ngay sau khi ghi đơn vào database, trước khi gửi RabbitMQ">Làm sập bản Booking sau khi ghi đơn</button>
       </div>
       <div class="row">
         <span class="muted">Suất chiếu</span>
@@ -43,6 +55,9 @@
     <div class="card"><div class="label">Hàng đợi payments</div><div class="big" id="queue">–</div><div class="sub" id="queueSub"></div></div>
     <div class="card"><div class="label">Hàng đợi refunds</div><div class="big" id="rqueue">–</div></div>
     <div class="card"><div class="label">Dead-letter (payments / refunds)</div><div class="big" id="dlq">–</div></div>
+    <div class="card"><div class="label">Outbox chưa gửi</div><div class="big" id="outbox">0</div><div class="sub" id="outboxSub"></div></div>
+    <div class="card"><div class="label">Bị giới hạn tốc độ (429)</div><div class="big" id="rateLimited">0</div><div class="sub">đếm chung trên Redis</div></div>
+    <div class="card"><div class="label">Ghế báo lại nhờ quét đối chiếu</div><div class="big" id="reconciled">0</div><div class="sub">tin hết hạn bị lỡ</div></div>
   </div>
 
   <div class="dash-grid">
@@ -89,6 +104,22 @@
           <div class="big">${v.requests.toLocaleString('vi-VN')}</div>
           <div class="sub">request · ${v.alive ? `chạy ${ago(v.startedAt)}` : 'không có nhịp tim'}</div>
         </div>`).join('');
+      $('nodes').innerHTML = s.nodes.length ? s.nodes.map((v) => `
+        <div class="card alive">
+          <div class="row" style="justify-content:space-between"><b>${App.icon('server', 'sm')} ${v.name}</b>
+            <span class="badge ${v.leader ? 'warn' : 'ok'}">${v.kind === 'listener' ? (v.leader ? '★ LEADER' : 'dự phòng') : 'SỐNG'}</span></div>
+          <div class="sub">${v.kind === 'worker' ? 'Payment Worker' : 'Expiry Listener'} · chạy ${ago(v.startedAt)}</div>
+        </div>`).join('') : '<p class="faint">Không có worker/listener nào gửi nhịp tim.</p>';
+      $('fencing').checked = s.settings.fencingEnabled;
+      $('fencingText').innerHTML = s.settings.fencingEnabled
+        ? 'Ghim khóa + fencing: <b style="color:var(--mine)">BẬT</b>'
+        : 'Ghim khóa + fencing: <b style="color:var(--sold)">TẮT</b> (chỉ còn UNIQUE)';
+      if (document.activeElement !== $('payExtend')) $('payExtend').value = s.settings.payExtend;
+      $('chaos').hidden = !s.chaosAllowed;
+      $('outbox').textContent = s.outbox.unpublished;
+      $('outboxSub').textContent = `relay đã gửi thay ${s.outbox.relayed} job`;
+      $('rateLimited').textContent = s.holds.rateLimited.toLocaleString('vi-VN');
+      $('reconciled').textContent = s.reconciled;
       $('lock').checked = s.settings.lockEnabled;
       $('lockText').innerHTML = s.settings.lockEnabled
         ? 'Khóa phân tán: <b style="color:var(--mine)">BẬT</b>'
@@ -145,6 +176,23 @@
       $('ctlMsg').innerHTML = '<div class="msg ok">Đã lưu thời gian giữ ghế (áp dụng cho lượt giữ mới).</div>';
     } catch (err) { $('ctlMsg').innerHTML = `<div class="msg err">${App.esc(err.message)}</div>`; }
   });
+  $('fencing').addEventListener('change', async (e) => {
+    await App.api('/admin/fencing', { method: 'PUT', body: { enabled: e.target.checked } });
+    log(`ghim khóa + fencing token ${e.target.checked ? 'BẬT' : 'TẮT'}`);
+    refresh();
+  });
+  $('savePayExtend').addEventListener('click', async () => {
+    try {
+      await App.api('/admin/pay-extend', { method: 'PUT', body: { seconds: Number($('payExtend').value) } });
+      $('ctlMsg').innerHTML = '<div class="msg ok">Đã lưu thời gian gia hạn khi thanh toán.</div>';
+    } catch (err) { $('ctlMsg').innerHTML = `<div class="msg err">${App.esc(err.message)}</div>`; }
+  });
+  $('chaos').addEventListener('click', async () => {
+    try {
+      await App.api('/admin/chaos/crash-after-insert', { method: 'POST' });
+      $('ctlMsg').innerHTML = '<div class="msg warn">Đã cài bẫy: bản Booking nhận đơn thanh toán kế tiếp sẽ sập ngay sau khi ghi đơn. Giờ hãy đặt vé ở tab khác và theo dõi ô "Outbox chưa gửi".</div>';
+    } catch (err) { $('ctlMsg').innerHTML = `<div class="msg err">${App.esc(err.message)}</div>`; }
+  });
   $('reset').addEventListener('click', async () => {
     const id = Number($('st').value);
     if (!confirm(`Xóa toàn bộ vé, đơn và ghế đang giữ của suất ${id}?`)) return;
@@ -171,7 +219,8 @@
   });
   socket.on('seats_released', (e) => {
     setSeats(e.seatIds, '');
-    log(`<span class="srv">${e.by}</span> nhả ${labels(e.seatIds)}${e.reason === 'expired' ? ' <i>(hết thời gian giữ)</i>' : ''}`);
+    const why = { expired: ' <i>(hết thời gian giữ)</i>', reconcile: ' <i>(quét đối chiếu phát hiện tin bị lỡ)</i>', stale: ' <i>(đơn treo quá lâu)</i>', cancelled: ' <i>(vé bị hủy)</i>' }[e.reason] || '';
+    log(`<span class="srv">${e.by}</span> nhả ${labels(e.seatIds)}${why}`);
   });
   socket.on('seats_sold', (e) => { setSeats(e.seatIds, 'sold'); log(`<span class="srv">${e.by}</span> đã bán ${labels(e.seatIds)}`); });
   socket.on('disconnect', () => log('<span style="color:var(--sold)">mất kết nối WebSocket, đang nối lại…</span>'));

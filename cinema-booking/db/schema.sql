@@ -73,6 +73,7 @@ CREATE TABLE bookings (
     user_id         UUID NOT NULL REFERENCES users(id),
     showtime_id     INT  NOT NULL REFERENCES showtimes(id),
     seat_ids        INT[] NOT NULL,
+    fence_tokens    BIGINT[],                         -- hạng mục 3: fencing token của từng ghế (cùng thứ tự seat_ids)
     hold_token      TEXT NOT NULL,
     status          TEXT NOT NULL DEFAULT 'PENDING'
                     CHECK (status IN ('PENDING', 'PAID', 'FAILED', 'CANCELLING', 'CANCELLED', 'REFUND_FAILED')),
@@ -106,6 +107,33 @@ CREATE TABLE tickets (
 -- Vé đã hủy (F5) giữ lại để tra cứu, và ghế đó bán lại được.
 CREATE UNIQUE INDEX uq_ticket_seat ON tickets (showtime_id, seat_id) WHERE status = 'VALID';
 CREATE INDEX idx_tickets_booking ON tickets(booking_id);
+
+-- ---------- Fencing token (hạng mục 3) ----------
+-- Token lớn nhất đã được dùng để ghi vé cho từng ghế. Worker chỉ được ghi vé khi token của
+-- đơn LỚN HƠN token đã lưu: một Worker "đứng hình" lâu rồi chạy tiếp với lượt giữ cũ sẽ bị
+-- từ chối, vì sau nó đã có lượt giữ mới hơn (token lớn hơn) chạm vào ghế này.
+CREATE TABLE seat_fence (
+    showtime_id INT    NOT NULL REFERENCES showtimes(id),
+    seat_id     INT    NOT NULL REFERENCES seats(id),
+    token       BIGINT NOT NULL,
+    PRIMARY KEY (showtime_id, seat_id)
+);
+
+-- ---------- Transactional Outbox (hạng mục 1) ----------
+-- Job gửi sang RabbitMQ được ghi vào bảng này CÙNG transaction với đơn hàng: có đơn là có job.
+-- Sau khi commit, Booking Server gửi ngay (đường nhanh); bản nào chết trước khi gửi thì vòng
+-- "relay" của các bản còn lại sẽ gửi thay (SELECT … FOR UPDATE SKIP LOCKED).
+CREATE TABLE outbox (
+    id           BIGSERIAL PRIMARY KEY,
+    queue        TEXT  NOT NULL CHECK (queue IN ('payments', 'refunds')),
+    message_id   TEXT  NOT NULL,
+    payload      JSONB NOT NULL,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    published_at TIMESTAMPTZ,
+    published_by TEXT,                               -- bản đã gửi: "booking-2" hoặc "booking-3 (relay)"
+    attempts     INT NOT NULL DEFAULT 0
+);
+CREATE INDEX idx_outbox_unpublished ON outbox (id) WHERE published_at IS NULL;
 
 -- ---------- Hoàn tiền (F5) ----------
 CREATE TABLE refunds (

@@ -7,6 +7,9 @@
 const express = require('express');
 const { HttpError, wrap, check } = require('../errors');
 const { requireUser, optionalUser, requireRole } = require('../middleware/auth');
+const { rateLimit } = require('../middleware/rateLimit');
+const config = require('../config');
+const { redis } = require('../infra/redis');
 const auth = require('../services/authService');
 const catalog = require('../services/catalogService');
 const holds = require('../services/holdService');
@@ -50,15 +53,17 @@ router.get('/showtimes/:id/seats', optionalUser, wrap(async (req, res) =>
 
 // ---------- Giữ ghế / nhả ghế ----------
 // body: { seatIds: [...], holdToken?: "..." } – có holdToken thì gộp ghế vào lượt giữ đang có
-router.post('/showtimes/:id/holds', requireUser, wrap(async (req, res) =>
+// Hạng mục 2: giới hạn tốc độ đếm chung trên Redis cho mọi bản Booking
+const holdLimit = rateLimit('holds', config.rateLimitHoldsPerSec);
+router.post('/showtimes/:id/holds', requireUser, holdLimit, wrap(async (req, res) =>
   res.status(201).json(await holds.holdSeats(req.user, id(req.params.id), req.body?.seatIds, req.body?.holdToken))));
-router.delete('/holds/:token/seats/:seatId', requireUser, wrap(async (req, res) =>
+router.delete('/holds/:token/seats/:seatId', requireUser, holdLimit, wrap(async (req, res) =>
   res.json(await holds.releaseSeats(req.user, req.params.token, [id(req.params.seatId)]))));
-router.delete('/holds/:token', requireUser, wrap(async (req, res) =>
+router.delete('/holds/:token', requireUser, holdLimit, wrap(async (req, res) =>
   res.json(await holds.releaseSeats(req.user, req.params.token))));
 
 // ---------- Thanh toán ----------
-router.post('/bookings', requireUser, wrap(async (req, res) => {
+router.post('/bookings', requireUser, rateLimit('bookings', config.rateLimitBookingsPerSec), wrap(async (req, res) => {
   const { booking, duplicate } = await bookings.createBooking(req.user, req.body?.holdToken, req.get('idempotency-key'));
   res.status(202).json({ ...booking, duplicate });
 }));
@@ -140,6 +145,25 @@ adm.put('/hold-ttl', wrap(async (req, res) => {
   if (!Number.isInteger(seconds) || seconds < 10 || seconds > 3600) throw new HttpError(400, 'TTL từ 10 đến 3600 giây');
   await settings.setHoldTtl(seconds);
   res.json(await settings.getSettings());
+}));
+// Hạng mục 3: bật/tắt ghim khóa + fencing token ở Worker (demo D16 trước/sau)
+adm.put('/fencing', wrap(async (req, res) => {
+  await settings.setFencingEnabled(Boolean(req.body?.enabled));
+  res.json(await settings.getSettings());
+}));
+// Số giây gia hạn khóa khi bắt đầu thanh toán (mặc định 120; hạ xuống để demo D16 nhanh)
+adm.put('/pay-extend', wrap(async (req, res) => {
+  const seconds = Number(req.body?.seconds);
+  if (!Number.isInteger(seconds) || seconds < 5 || seconds > 600) throw new HttpError(400, 'Gia hạn từ 5 đến 600 giây');
+  await settings.setPayExtend(seconds);
+  res.json(await settings.getSettings());
+}));
+// Hạng mục 1: demo "bản Booking sập giữa ghi DB và gửi RabbitMQ". Bản nào nhận đơn kế tiếp sẽ
+// thoát ngay sau khi commit; relay của bản khác phải gửi job thay. Chỉ khi ALLOW_CHAOS=1.
+adm.post('/chaos/crash-after-insert', wrap(async (_req, res) => {
+  if (!config.allowChaos) throw new HttpError(403, 'Chưa bật ALLOW_CHAOS=1 trong .env');
+  await redis.set('chaos:crash_after_insert', '1', 'EX', 300);
+  res.json({ armed: true });
 }));
 adm.post('/reset', wrap(async (req, res) => res.json(await admin.resetShowtime(id(req.body?.showtimeId || 1)))));
 adm.post('/reset-counters', wrap(async (_req, res) => { await admin.resetCounters(); res.json({ ok: true }); }));

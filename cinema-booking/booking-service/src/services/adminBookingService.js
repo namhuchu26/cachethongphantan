@@ -1,6 +1,6 @@
 // F4/F5: tra cứu đơn, admin hủy vé, thử hoàn tiền lại.
-const { pool } = require('../infra/db');
-const { publishRefund } = require('../infra/mq');
+const { pool, tx } = require('../infra/db');
+const outbox = require('./outbox');
 const { HttpError } = require('../errors');
 const { cancelBooking, loadBooking } = require('./bookingService');
 const { audit } = require('./audit');
@@ -43,12 +43,15 @@ async function adminCancel(actor, id, reason) {
 
 /** Hoàn tiền thất bại (REFUND_FAILED) → thử lại */
 async function retryRefund(actor, id) {
-  const { rowCount } = await pool.query(
-    `UPDATE bookings SET status = 'CANCELLING', updated_at = now() WHERE id = $1 AND status = 'REFUND_FAILED'`, [id]);
-  if (!rowCount) throw new HttpError(409, 'Chỉ thử lại được đơn đang ở trạng thái hoàn tiền thất bại');
-  await pool.query(`UPDATE refunds SET status = 'PENDING', error = NULL, updated_at = now() WHERE booking_id = $1`, [id]);
-  const { rows } = await pool.query('SELECT showtime_id FROM bookings WHERE id = $1', [id]);
-  await publishRefund({ bookingId: id, showtimeId: rows[0].showtime_id });
+  const entry = await tx(async (c) => {
+    const { rows } = await c.query(
+      `UPDATE bookings SET status = 'CANCELLING', updated_at = now() WHERE id = $1 AND status = 'REFUND_FAILED'
+       RETURNING showtime_id`, [id]);
+    if (!rows[0]) throw new HttpError(409, 'Chỉ thử lại được đơn đang ở trạng thái hoàn tiền thất bại');
+    await c.query(`UPDATE refunds SET status = 'PENDING', error = NULL, updated_at = now() WHERE booking_id = $1`, [id]);
+    return outbox.enqueue(c, 'refunds', `refund-${id}`, { bookingId: id, showtimeId: rows[0].showtime_id });
+  });
+  await outbox.publishNow(entry);
   await audit(actor, 'booking.retry_refund', 'booking', id);
 }
 

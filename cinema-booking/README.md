@@ -5,6 +5,10 @@ suất chiếu chỉ bán được đúng một lần nhờ **khóa phân tán t
 trong PostgreSQL** (lớp 2). Thanh toán và hoàn tiền xử lý bất đồng bộ qua **RabbitMQ**, gọi một
 **cổng thanh toán giả lập** có idempotency key.
 
+Giai đoạn 2 (chịu lỗi trong code): **Transactional Outbox** (đơn đã ghi thì chắc chắn tới Worker),
+**rate limit phân tán** trên Redis, **ghim khóa + fencing token** (người đang giữ khóa hợp lệ luôn thắng),
+**2 Payment Worker + 2 Expiry Listener bầu leader bằng lease**, và **một đồng hồ chung** (giờ của Redis).
+
 Sơ đồ kiến trúc, luồng đặt vé và vòng đời ghế: `../docs/so-do-du-an.drawio` (mở bằng https://app.diagrams.net
 hoặc extension "Draw.io Integration" của VS Code). Kế hoạch hoàn thiện: xem `../docs/agent.md`.
 
@@ -14,10 +18,15 @@ Yêu cầu: Docker Desktop đang chạy, Node.js 18+ (để chạy test và ki�
 
 ```bash
 cd cinema-booking
-docker compose up -d --build --wait      # lần đầu mất vài phút; 10 container phải "healthy"/"running"
+cp .env.example .env                     # lần đầu: mật khẩu, secret – rồi ĐỔI giá trị trong .env
+docker compose up -d --build --wait      # lần đầu mất vài phút; 12 container phải "healthy"/"running"
 ```
 
+Mật khẩu PostgreSQL, RabbitMQ, `JWT_SECRET`, `QR_SECRET`, mật khẩu admin nằm trong `.env` (không commit).
+Thiếu `.env` thì `docker compose` dừng ngay và báo lỗi.
+
 Đổi `db/schema.sql` hoặc `db/seed.sql` thì phải tạo lại dữ liệu: `docker compose down -v && docker compose up -d --build --wait`.
+Muốn giữ dữ liệu cũ của giai đoạn 1 thì chạy `db/migrations/002-giai-doan-2.sql` (hướng dẫn trong file).
 
 | Địa chỉ | Nội dung |
 | --- | --- |
@@ -25,7 +34,7 @@ docker compose up -d --build --wait      # lần đầu mất vài phút; 10 con
 | http://localhost:8080/checkin.html | Soát vé bằng camera hoặc nhập mã (nhân viên) |
 | http://localhost:8080/admin.html | Quản trị: suất chiếu, phim, phòng + sơ đồ ghế, đơn hàng, người dùng, báo cáo, nhật ký, cổng thanh toán |
 | http://localhost:8080/dashboard.html | Vận hành: server sống/chết, bật/tắt khóa, hàng đợi, sơ đồ ghế realtime |
-| http://localhost:15673 | Trang quản trị RabbitMQ (cinema / cinema) |
+| http://localhost:15673 | Trang quản trị RabbitMQ (tài khoản `RABBITMQ_USER` / `RABBITMQ_PASSWORD` trong `.env`) |
 
 ### Tài khoản demo
 
@@ -36,24 +45,24 @@ docker compose up -d --build --wait      # lần đầu mất vài phút; 10 con
 | Khách | `an@cinema.local`, `binh@cinema.local` | `123456` |
 
 Khách mới tự đăng ký ở trang Đăng nhập. Tài khoản được Booking Server tạo khi khởi động lần đầu (đổi bằng biến
-`ADMIN_EMAIL`, `ADMIN_PASSWORD`; tắt tài khoản demo bằng `SEED_DEMO_USERS=0`).
+`ADMIN_EMAIL`, `ADMIN_PASSWORD` trong `.env`; tắt tài khoản demo bằng `SEED_DEMO_USERS=0`).
 
 Dữ liệu mẫu có **suất 7 bắt đầu 90 phút sau khi tạo database** để thử ngay mua vé → soát vé (soát vé mở từ 2 giờ
 trước giờ chiếu; ngừng bán 15 phút trước giờ chiếu; khách hủy vé được trước giờ chiếu 2 giờ). Xem lại sau đó thì
-vào Quản trị → Suất chiếu → thêm suất mới.
+vào Quản trị → Suất chiếu → thêm suất mới. (`loadtest/rush.js` tự tạo suất riêng "Kiểm thử tải", không cần suất mẫu.)
 
-## Các thành phần (10 container)
+## Các thành phần (12 container)
 
 | Container | Vai trò |
 | --- | --- |
 | `cds-nginx` | Load balancer, chia request round-robin cho 3 Booking Server, tự bỏ qua server chết; phục vụ frontend |
-| `booking-1`, `booking-2`, `booking-3` | Booking Server (Node.js + Express + Socket.IO), stateless, cùng một code; health check kiểm tra Redis + PostgreSQL + RabbitMQ; tắt êm khi nhận SIGTERM |
-| `cds-redis` | Khóa ghế (TTL) + lượt giữ, refresh token, mốc thu hồi phiên, cấu hình dùng chung, nhịp tim, Pub/Sub (Socket.IO, vô hiệu hóa cache) |
-| `cds-postgres` | Người dùng, phim, phòng, ghế, suất chiếu (chống trùng lịch bằng EXCLUDE), đơn, vé (`UNIQUE (showtime_id, seat_id) WHERE VALID`), hoàn tiền, nhật ký |
+| `booking-1`, `booking-2`, `booking-3` | Booking Server (Node.js + Express + Socket.IO), stateless, cùng một code; health check kiểm tra Redis + PostgreSQL + RabbitMQ; tắt êm khi nhận SIGTERM; mỗi bản chạy vòng **relay outbox** và job dọn đơn PENDING quá 10 phút |
+| `cds-redis` | Khóa ghế (TTL) + lượt giữ, **fencing token**, refresh token, mốc thu hồi phiên, cấu hình dùng chung, **bộ đếm rate limit**, **lease bầu leader**, nhịp tim, Pub/Sub (Socket.IO, vô hiệu hóa cache); lệnh `TIME` là **đồng hồ chung** |
+| `cds-postgres` | Người dùng, phim, phòng, ghế, suất chiếu (chống trùng lịch bằng EXCLUDE), đơn, vé (`UNIQUE (showtime_id, seat_id) WHERE VALID`), **`seat_fence`** (fencing token lớn nhất mỗi ghế), **`outbox`**, hoàn tiền, nhật ký |
 | `cds-rabbitmq` | Hàng đợi `payments` và `refunds` (durable), mỗi hàng đợi có dead-letter queue |
 | `payment-gateway` | Cổng thanh toán giả lập (vai ngân hàng bên ngoài): trừ tiền / hoàn tiền có idempotency key, chọn được chế độ lỗi để demo |
-| `payment-worker` | Thanh toán đơn mới, hoàn tiền khi hủy (Saga), xử lý dead-letter queue |
-| `expiry-listener` | Nghe sự kiện hết hạn khóa ghế của Redis, báo trình duyệt đổi ghế về trống |
+| `payment-worker-1`, `payment-worker-2` | Thanh toán đơn mới (**ghim khóa → trừ tiền → ghi vé có kiểm tra fencing token**), hoàn tiền khi hủy (Saga), xử lý dead-letter queue. RabbitMQ chia job cho 2 bản; bản chết thì job chưa ACK được giao lại |
+| `expiry-listener-1`, `expiry-listener-2` | Nghe sự kiện hết hạn khóa ghế của Redis, báo trình duyệt đổi ghế về trống. **Bầu leader bằng lease** (chỉ leader phát), leader **quét đối chiếu** 30 giây/lần để bù tin bị lỡ |
 
 ## Cấu trúc thư mục
 
@@ -61,24 +70,30 @@ vào Quản trị → Suất chiếu → thêm suất mới.
 cinema-booking/
 ├── docker-compose.yml
 ├── nginx/nginx.conf                      # upstream 3 server, failover, WebSocket
+├── .env.example                          # mẫu mật khẩu / secret → cp sang .env
 ├── db/schema.sql, db/seed.sql            # bảng + dữ liệu mẫu (3 phim, 2 phòng, 7 suất)
+├── db/migrations/002-giai-doan-2.sql     # chuyển database cũ sang giai đoạn 2, không mất dữ liệu
 ├── booking-service/
 │   ├── src/index.js                      # khởi động, /health, tắt êm (S4)
 │   ├── src/middleware/auth.js            # JWT + thu hồi phiên tức thì qua Redis (F1)
-│   ├── src/services/seatLock.js          # ★ KHÓA GHẾ PHÂN TÁN (Lua): giữ, thêm, nhả, đóng băng lượt giữ
-│   ├── src/services/holdService.js       # giữ / gộp / nhả ghế (một lượt giữ = một giỏ hàng)
-│   ├── src/services/bookingService.js    # thanh toán, Vé của tôi, hủy vé (Saga bước 1)
+│   ├── src/middleware/rateLimit.js       # ★ rate limit phân tán: bộ đếm chung trên Redis (hạng mục 2)
+│   ├── src/services/seatLock.js          # ★ KHÓA GHẾ PHÂN TÁN (Lua): giữ, thêm, nhả, đóng băng, ghim, fencing token
+│   ├── src/services/holdService.js       # giữ / gộp / nhả ghế (một lượt giữ mỗi người mỗi suất, giờ Redis)
+│   ├── src/services/bookingService.js    # thanh toán (đơn + outbox cùng transaction), Vé của tôi, hủy vé
+│   ├── src/services/outbox.js            # ★ TRANSACTIONAL OUTBOX: relay SKIP LOCKED + dọn đơn treo (hạng mục 1)
 │   ├── src/services/ticketService.js     # QR có chữ ký HMAC, soát vé compare-and-set (F3)
 │   ├── src/services/catalogService.js    # phim, suất, sơ đồ ghế + vô hiệu hóa cache qua Pub/Sub (F4)
 │   ├── src/services/adminCatalogService.js  # quản trị phim, phòng + sơ đồ ghế, suất chiếu
 │   ├── src/services/authService.js, userAdminService.js, adminBookingService.js, reportService.js, audit.js
 │   ├── src/routes/index.js               # toàn bộ REST API
-│   └── tests/seatLock.test.js            # 12 unit test khóa ghế / lượt giữ (Redis thật)
-├── payment-worker/src/worker.js          # ★ ACK thủ công, retry, DLQ, idempotent, hoàn tiền bù trừ
+│   └── tests/seatLock.test.js            # 16 unit test khóa ghế / lượt giữ / fencing / ghim (Redis thật)
+├── payment-worker/src/worker.js          # ★ ghim khóa, fencing, ACK thủ công, retry, DLQ, idempotent, hoàn tiền bù trừ
 ├── payment-gateway/src/server.js         # cổng thanh toán giả lập (F7)
-├── expiry-listener/src/listener.js       # nghe __keyevent@0__:expired
+├── expiry-listener/src/listener.js       # ★ nghe __keyevent@0__:expired, bầu leader bằng lease, quét đối chiếu
 ├── frontend/                             # index, login, seats, my-tickets, ticket, account, checkin, admin, dashboard
 ├── tests/integration.test.mjs            # 14 test tích hợp trên cả hệ thống
+├── tests/giai-doan-2.test.mjs            # 7 test tích hợp giai đoạn 2 (outbox có làm sập thật, rate limit…)
+├── scenarios/                            # kịch bản chịu lỗi cần tắt/bật container: D16, D17, D18
 └── loadtest/rush.js                      # kiểm thử tải 5.000 request vào 100 ghế
 ```
 
@@ -88,8 +103,9 @@ Cần hệ thống đang chạy (`docker compose up -d --build --wait`).
 
 ```bash
 cd booking-service && npm ci && cd ..      # lần đầu: cài thư viện cho unit test
-npm run test:all                           # 12 unit test + 14 test tích hợp
+npm run test:all                           # 16 unit test + 21 test tích hợp
 node loadtest/rush.js                      # D2: 5.000 request vào 100 ghế (lần đầu tự tạo 300 tài khoản khách)
+npm run scenarios                          # D16–D18: tắt/bật container thật (mất khoảng 2 phút)
 ```
 
 GitHub Actions (`.github/workflows/test.yml`) chạy toàn bộ những lệnh trên mỗi lần push.
@@ -102,17 +118,22 @@ GitHub Actions (`.github/workflows/test.yml`) chạy toàn bộ những lệnh t
 | D2 | Bắn tải, bật/tắt khóa | `node loadtest/rush.js` khi khóa BẬT → 100 lượt giữ, 0 trùng. Tắt khóa ở trang Vận hành, chạy lại → hàng chục ghế bị giữ trùng. **Nhớ bật lại khóa.** |
 | D3 | Giữ ghế hết hạn | Vận hành: thời gian giữ ghế 20 giây. Giữ ghế rồi không thanh toán → ghế tự về trống trên mọi màn hình. |
 | D4 | Booking Server chết | `docker stop booking-2` (tắt êm: phục vụ nốt request đang chạy) → trang Vận hành báo CHẾT, đặt vé vẫn chạy. `docker start booking-2`. |
-| D5 | Worker chết | `docker stop payment-worker`, thanh toán → đơn nằm chờ (hàng đợi = 1). `docker start payment-worker` → PAID. |
+| D5 | Worker chết | `docker stop payment-worker-1 payment-worker-2`, thanh toán → đơn nằm chờ (hàng đợi = 1). `docker start payment-worker-1 payment-worker-2` → PAID (nếu chưa ai giữ lại ghế trong lúc chờ – xem D16). |
 | D6 | Gửi trùng thanh toán | Trang chọn ghế: giữ ghế rồi bấm "Thử gửi trùng thanh toán 2 lần" → 2 request cùng Idempotency-Key chỉ tạo 1 đơn. |
 | D12 | Hai cửa soát cùng quét một vé | Mở `checkin.html` ở 2 tab (đăng nhập `staff`), dán cùng một mã QR, bấm gần như cùng lúc → đúng một tab "MỜI VÀO", tab kia "VÉ ĐÃ DÙNG". |
 | D13 | Đổi giá có hiệu lực trên mọi bản | Quản trị → Suất chiếu → Sửa giá → tải lại trang chọn ghế nhiều lần (badge "API: booking-x" đổi) → luôn là giá mới. |
 | D14 | Cổng thanh toán treo | Quản trị → Cổng thanh toán → "Treo" → mua vé → `docker compose logs -f payment-worker`: quá thời gian chờ → hỏi lại cổng → PAID, cổng chỉ có 1 lệnh trừ tiền. |
 | D15 | Hủy vé, người khác mua lại | Khách hủy vé ở Vé của tôi (suất còn > 2 giờ) → hoàn tiền → ghế trống lại trên mọi màn hình → khách khác mua được. |
+| D16 | Người giữ khóa hợp lệ luôn thắng (fencing) | `node scenarios/d16-fencing.mjs`. Tắt worker, An thanh toán, khóa An hết hạn, Bình giữ ghế, bật worker. Fencing TẮT → An lấy mất ghế, Bình thua. Fencing BẬT → An FAILED (không bị trừ tiền), Bình PAID. Làm tay: Vận hành → thời gian giữ 10 giây, gia hạn khi thanh toán 5 giây, bật/tắt "Ghim khóa + fencing". |
+| D17 | Listener leader chết | `node scenarios/d17-listener-leader.mjs`. Hoặc tay: Vận hành xem ★ LEADER → `docker kill expiry-listener-1` (hoặc -2) → sau ≤ 10 giây bản kia thành ★ LEADER. Tắt cả hai, để ghế hết hạn, bật lại → ghế vẫn được báo trống (ô "Ghế báo lại nhờ quét đối chiếu"). |
+| D18 | Worker chết giữa lúc trừ tiền | `node scenarios/d18-worker-crash.mjs`. Cổng chậm 6 giây; `docker kill` worker đang xử lý → bản còn lại nhận lại job → PAID, cổng chỉ có 1 lệnh trừ tiền. |
+| D19 | Bản Booking sập giữa ghi DB và gửi RabbitMQ (Outbox) | Vận hành → "Làm sập bản Booking sau khi ghi đơn" → đặt vé ở tab khác → trình duyệt báo lỗi, bản đó khởi động lại; ô "Outbox chưa gửi" = 1 rồi về 0 sau ~5 giây (`docker compose logs booking-1 booking-2 booking-3 \| grep relay`) → bấm Thanh toán lại → đơn đã PAID. Cần `ALLOW_CHAOS=1`. |
+| D20 | Rate limit phân tán | Script gửi 30 request giữ ghế trong 1 giây từ một tài khoản → khoảng 20 bị 429, dù Nginx chia cho cả 3 bản (bộ đếm nằm trên Redis). Ô "Bị giới hạn tốc độ" trên trang Vận hành tăng. Test: `tests/giai-doan-2.test.mjs`. |
 
 ## Lệnh hữu ích
 
 ```bash
-docker compose logs -f payment-worker expiry-listener   # worker xử lý đơn / hoàn tiền, ghế hết hạn
+docker compose logs -f payment-worker-1 payment-worker-2 expiry-listener-1 expiry-listener-2   # worker, listener (ai là leader)
 docker compose logs -f booking-1 booking-2 booking-3
 docker exec -it cds-redis redis-cli keys 'seat:*'        # xem khóa ghế trên Redis
 docker exec -it cds-postgres psql -U cinema -c "select status, count(*) from bookings group by status"
@@ -126,7 +147,10 @@ docker exec -it cds-postgres psql -U cinema -c "select status, count(*) from boo
 | Khách | `GET /api/movies`, `/movies/:id/showtimes`, `/movies/:id/poster`, `/showtimes/:id/seats` · `POST /api/showtimes/:id/holds` · `DELETE /api/holds/:token[/seats/:seatId]` · `POST /api/bookings` (header `Idempotency-Key`) · `GET /api/bookings/:id` |
 | Vé của tôi | `GET /api/me/bookings?scope=upcoming\|past\|cancelled`, `GET /api/me/bookings/:id` (kèm QR), `POST /api/me/bookings/:id/cancel` |
 | Nhân viên | `POST /api/checkin {code}` |
-| Quản trị | `/api/admin/movies`, `/rooms`, `/showtimes` (+ `/cancel`), `/bookings` (+ `/cancel`, `/retry-refund`), `/users` (+ `/reset-password`), `/reports` (+ `/export.csv`), `/audit`, `/gateway`, `/stats`, `/lock`, `/hold-ttl`, `/reset` |
+| Quản trị | `/api/admin/movies`, `/rooms`, `/showtimes` (+ `/cancel`), `/bookings` (+ `/cancel`, `/retry-refund`), `/users` (+ `/reset-password`), `/reports` (+ `/export.csv`), `/audit`, `/gateway`, `/stats`, `/lock`, `/hold-ttl`, `/fencing`, `/pay-extend`, `/chaos/crash-after-insert`, `/reset` |
+
+Giới hạn tốc độ (mỗi người dùng, chung cho mọi bản): giữ/nhả ghế 10 request/giây, thanh toán 5 request/giây → vượt nhận **429**.
+Giữ ghế trả về `ttlMs` (số mili giây còn lại, tính bằng giờ Redis) – trình duyệt đếm ngược theo số này.
 
 Sự kiện Socket.IO (server → client): `hello`, `seats_held`, `seats_released`, `seats_sold`, `seats_reset`,
 `showtime_cancelled`, `booking_result`. Client → server: `join_showtime`, `leave_showtime`.

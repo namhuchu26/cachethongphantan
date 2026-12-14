@@ -37,7 +37,7 @@ async function issueTokens(user) {
     .sadd(sessionsKey(user.id), refreshToken)
     .expire(sessionsKey(user.id), REFRESH_TTL())
     .exec();
-  return { accessToken: signAccessToken(user), refreshToken, user: publicUser(user) };
+  return { accessToken: await signAccessToken(user), refreshToken, user: publicUser(user) };
 }
 
 async function register(body) {

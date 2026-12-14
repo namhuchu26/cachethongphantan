@@ -3,14 +3,15 @@
 const test = require('node:test');
 const assert = require('node:assert');
 const Redis = require('ioredis');
-const { createSeatLock, seatKey, holdKey, holdSeatsKey } = require('../src/services/seatLock');
+const { createSeatLock, seatKey, holdKey, holdSeatsKey, fenceKey } = require('../src/services/seatLock');
 
 const redis = new Redis(process.env.REDIS_URL || 'redis://localhost:6380');
 const lock = createSeatLock(redis);
 const ST = 9999; // suất chiếu giả, không đụng dữ liệu thật
 
 async function clean() {
-  const keys = [...await redis.keys(`seat:${ST}:*`), ...await redis.keys('hold:test-*')];
+  const keys = [...await redis.keys(`seat:${ST}:*`), ...await redis.keys('hold:test-*'),
+    ...await redis.keys(`userhold:${ST}:*`), ...await redis.keys(`fence:${ST}:*`)];
   if (keys.length) await redis.del(...keys);
 }
 
@@ -18,8 +19,8 @@ test.beforeEach(clean);
 test.after(async () => { await clean(); redis.disconnect(); });
 
 const addArgs = (token, seatIds, isNew, extra = {}) => ({
-  token, showtimeId: ST, seatIds, value: `an:${token}`, ttl: 60, max: 8, userId: 'an',
-  expiresAt: Date.now() + 60000, holdKeyTtl: 300, isNew, ...extra,
+  token, showtimeId: ST, seatIds, value: `an:${token}`, holdTtl: 60, max: 8, userId: 'an',
+  holdKeyTtl: 300, isNew, ...extra,
 });
 
 test('S1: 20 request thêm ghế song song vào CÙNG một lượt giữ – không mất ghế nào', async () => {
@@ -41,7 +42,7 @@ test('holdAdd: lượt giữ của người khác bị từ chối, ghế có ng
   await lock.holdAdd(addArgs('test-a', [30], true));
   const r1 = await lock.holdAdd(addArgs('test-a', [31], false, { userId: 'binh', value: 'binh:test-a' }));
   assert.equal(r1.code, -5);
-  await lock.holdAdd(addArgs('test-b', [32], true));
+  await lock.holdAdd(addArgs('test-b', [32], true, { userId: 'binh', value: 'binh:test-b' }));
   const r2 = await lock.holdAdd(addArgs('test-a', [32], false));
   assert.equal(r2.code, -4);
   assert.equal(r2.conflictSeatId, 32);
@@ -52,6 +53,8 @@ test('holdFreeze: đóng băng khi thanh toán – không thêm/bớt ghế đư
   const f = await lock.holdFreeze({ token: 'test-f', userId: 'an', idemKey: 'k1' });
   assert.equal(f.code, 0);
   assert.deepEqual(f.seatIds, [40, 41]);
+  assert.equal(f.fences.length, 2);                          // kèm fencing token của từng ghế
+  assert.ok(f.fences.every((t) => t > 0));
   assert.equal((await lock.holdAdd(addArgs('test-f', [42], false))).code, -2);
   assert.equal((await lock.holdRemove({ token: 'test-f', showtimeId: ST, seatIds: [40], value: 'an:test-f', userId: 'an' })).code, -2);
   // Gửi trùng thanh toán cùng Idempotency-Key vẫn được, key khác thì không
@@ -128,4 +131,60 @@ test('TẮT khóa (holdUnsafe): race condition cho phép nhiều người cùng 
   const winners = results.filter((r) => r.ok).length;
   console.log(`  holdUnsafe: ${winners}/10 người cùng "giữ được" ghế 43`);
   assert.ok(winners > 1, 'mong đợi có race condition khi tắt khóa');
+});
+
+// ---------------- Giai đoạn 2 ----------------
+
+test('Hạng mục 4: thời điểm hết hạn tính bằng giờ Redis, ghế thêm sau hết hạn CÙNG lúc', async () => {
+  const r1 = await lock.holdAdd(addArgs('test-clock', [60], true));
+  const [sec, usec] = await redis.time();
+  const redisNow = Number(sec) * 1000 + Math.floor(Number(usec) / 1000);
+  assert.ok(Math.abs(r1.expiresAt - (redisNow + 60000)) < 1000, 'hết hạn = giờ Redis + 60 giây');
+  await new Promise((r) => setTimeout(r, 1100));
+  const r2 = await lock.holdAdd(addArgs('test-clock', [61], false));
+  assert.equal(r2.expiresAt, r1.expiresAt);                  // không bị "gia hạn" khi thêm ghế
+  assert.ok(Math.abs((await redis.ttl(seatKey(ST, 61))) - (await redis.ttl(seatKey(ST, 60)))) <= 1);
+});
+
+test('Hạng mục 2: một người chỉ có MỘT lượt giữ mở cho mỗi suất → lượt mới bị chỉ về lượt cũ', async () => {
+  assert.equal((await lock.holdAdd(addArgs('test-u1', [70], true))).code, 0);
+  const r = await lock.holdAdd(addArgs('test-u2', [71], true, { value: 'an:test-u2' }));
+  assert.equal(r.code, -6);
+  assert.equal(r.existingToken, 'test-u1');
+  assert.equal(await redis.exists(seatKey(ST, 71)), 0);      // chưa khóa gì
+  // Người khác thì vẫn mở lượt giữ riêng được
+  assert.equal((await lock.holdAdd(addArgs('test-u3', [72], true, { userId: 'binh', value: 'binh:test-u3' }))).code, 0);
+  // Lượt giữ cũ đang thanh toán → được mở lượt mới
+  await lock.holdFreeze({ token: 'test-u1', userId: 'an', idemKey: 'k' });
+  assert.equal((await lock.holdAdd(addArgs('test-u4', [73], true, { value: 'an:test-u4' }))).code, 0);
+});
+
+test('Hạng mục 3: fencing token tăng dần – người giữ sau luôn có token lớn hơn người giữ trước', async () => {
+  const r1 = await lock.holdAdd(addArgs('test-fa', [80], true, { holdTtl: 1 }));
+  const t1 = r1.fences[80];
+  await redis.del(seatKey(ST, 80));                           // giả lập khóa của An hết hạn
+  const r2 = await lock.holdAdd(addArgs('test-fb', [80], true, { userId: 'binh', value: 'binh:test-fb' }));
+  const t2 = r2.fences[80];
+  assert.ok(t2 > t1, `token mới ${t2} phải lớn hơn token cũ ${t1}`);
+  // Token không nhỏ hơn "giây hiện tại × 1000" → vẫn tăng kể cả khi Redis mất bộ đếm (failover)
+  await redis.del(fenceKey(ST, 80));
+  const [t3] = await lock.nextFences(ST, [80]);
+  assert.ok(Number(t3) >= Math.floor(Date.now() / 1000 - 5) * 1000);
+});
+
+test('Hạng mục 3: ghim khóa – chỉ ghim được khi ghế còn thuộc đơn; đã ghim thì không ai giữ được', async () => {
+  await lock.holdAdd(addArgs('test-p', [90, 91], true));
+  assert.deepEqual(await lock.pin(ST, [90, 91], 'an:test-p', 'test-p', 60), { ok: true });
+  assert.equal(await redis.get(seatKey(ST, 90)), 'PAYING:test-p');
+  // Ghim lại (job giao lại) vẫn được
+  assert.equal((await lock.pin(ST, [90, 91], 'an:test-p', 'test-p', 60)).ok, true);
+  // Người khác không giữ được ghế đã ghim
+  const b = await lock.holdAdd(addArgs('test-q', [90], true, { userId: 'binh', value: 'binh:test-q' }));
+  assert.equal(b.code, -4);
+  // Khóa đã sang tay người khác → ghim thất bại, KHÔNG đổi gì
+  await redis.set(seatKey(ST, 92), 'binh:test-q', 'EX', 60);
+  const r = await lock.pin(ST, [93, 92], 'an:test-x', 'test-x', 60);
+  assert.deepEqual(r, { ok: false, conflictSeatId: 92 });
+  assert.equal(await redis.get(seatKey(ST, 92)), 'binh:test-q');
+  assert.equal(await redis.exists(seatKey(ST, 93)), 0);
 });

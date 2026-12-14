@@ -12,13 +12,28 @@
 //
 // Hai dead-letter queue (S2): job thử mãi không được sẽ vào DLQ. Worker nghe DLQ để đánh
 // dấu đơn thất bại (và hoàn tiền nếu đã lỡ trừ), thay vì để đơn nằm PENDING mãi mãi.
+//
+// Hạng mục 3 – NGƯỜI ĐANG GIỮ KHÓA HỢP LỆ LUÔN THẮNG. Thứ tự xử lý một đơn:
+//   1. GHIM khóa (Lua nguyên tử): ghế vẫn là "{userId}:{holdToken}" thì đổi thành "PAYING:{holdToken}"
+//      TTL 60 giây. Khóa đã hết hạn / đã sang tay người khác → FAILED ngay, CHƯA trừ tiền.
+//   2. Trừ tiền ở cổng thanh toán.
+//   3. Transaction PostgreSQL: ghi fencing token của từng ghế vào seat_fence, chỉ khi LỚN HƠN token
+//      đã lưu (Worker "đứng hình" lâu với lượt giữ cũ sẽ bị chặn) → ghi vé (UNIQUE) → PAID.
+//   4. Đánh dấu SOLD trên Redis – chỉ những ghế còn đang bị chính đơn này ghim.
+// Cờ config:fencing_enabled = 0 tắt bước 1 và kiểm tra fencing ở bước 3 để demo trước/sau (D16).
+//
+// Hạng mục 4: chạy 2 bản (payment-worker-1, -2). RabbitMQ chia job cho cả hai; job chưa ACK của
+// bản chết được giao lại cho bản còn sống. Kiểm tra trạng thái + SELECT … FOR UPDATE + idempotency
+// key ở cổng thanh toán làm cho lần xử lý thứ hai (nếu có) không có tác dụng.
 const amqp = require('amqplib');
 const crypto = require('crypto');
 const Redis = require('ioredis');
 const { Pool } = require('pg');
 const { Emitter } = require('@socket.io/redis-emitter');
 
+const NAME = process.env.WORKER_NAME || 'payment-worker';
 const DLX = 'payments.dlx';
+const PIN_TTL = Number(process.env.PIN_TTL_SECONDS || 60);
 const MAX_RETRIES = 3;
 const GATEWAY = process.env.GATEWAY_URL || 'http://localhost:4000';
 const GATEWAY_TIMEOUT_MS = Number(process.env.GATEWAY_TIMEOUT_MS || 5000);
@@ -29,15 +44,35 @@ const emitter = new Emitter(redis);   // phát sự kiện Socket.IO tới mọi
 pool.on('error', (e) => log('[db]', e.message));
 redis.on('error', (e) => log('[redis]', e.message));
 
-// Đánh dấu đã bán: bỏ TTL, giá trị SOLD
-redis.defineCommand('seatMarkSold', {
-  lua: `for i, key in ipairs(KEYS) do redis.call('SET', key, 'SOLD') end return 1`,
+// Hạng mục 3 – ghim khóa. ARGV: [giá trị lượt giữ, giá trị đã ghim, ttl].
+// Mỗi ghế phải đang là lượt giữ của đơn, đã bị chính đơn này ghim (job giao lại), hoặc đã hết hạn
+// mà CHƯA ai giữ lại (không có ai hợp lệ hơn) thì mới ghim. Ghế đã sang tay người khác / đã bán → thua.
+// Trả về 0 nếu thành công, ngược lại vị trí (1-based) của ghế đầu tiên không còn thuộc đơn.
+redis.defineCommand('seatPin', {
+  lua: `for i, key in ipairs(KEYS) do
+          local v = redis.call('GET', key)
+          if v and v ~= ARGV[1] and v ~= ARGV[2] then return i end
+        end
+        for i, key in ipairs(KEYS) do redis.call('SET', key, ARGV[2], 'EX', ARGV[3]) end
+        return 0`,
 });
-// Nhả những ghế còn thuộc lượt giữ này; trả về vị trí các ghế đã nhả
+// Đánh dấu đã bán. ARGV[1] = '1' (fencing bật): chỉ đổi khóa đang bị đơn này ghim / giữ, hoặc đã
+// mất; không đè lên lượt giữ của người khác. ARGV[1] = '0': đè hết (hành vi cũ, để so sánh).
+redis.defineCommand('seatMarkSold', {
+  lua: `for i, key in ipairs(KEYS) do
+          local v = redis.call('GET', key)
+          if ARGV[1] == '0' or v == false or v == ARGV[2] or v == ARGV[3] then redis.call('SET', key, 'SOLD') end
+        end
+        return 1`,
+});
+// Nhả những ghế còn thuộc đơn này (đang giữ hoặc đã ghim); trả về vị trí các ghế đã nhả
 redis.defineCommand('seatReleaseOwned', {
   lua: `local out = {}
         for i, key in ipairs(KEYS) do
-          if redis.call('GET', key) == ARGV[1] then redis.call('DEL', key); table.insert(out, i) end
+          local v = redis.call('GET', key)
+          if v == ARGV[1] or v == ARGV[2] then
+            redis.call('DEL', key); redis.call('SREM', 'expiry:known', string.sub(key, 6)); table.insert(out, i)
+          end
         end
         return out`,
 });
@@ -45,7 +80,9 @@ redis.defineCommand('seatReleaseOwned', {
 redis.defineCommand('seatUnsell', {
   lua: `local out = {}
         for i, key in ipairs(KEYS) do
-          if redis.call('GET', key) == 'SOLD' then redis.call('DEL', key); table.insert(out, i) end
+          if redis.call('GET', key) == 'SOLD' then
+            redis.call('DEL', key); redis.call('SREM', 'expiry:known', string.sub(key, 6)); table.insert(out, i)
+          end
         end
         return out`,
 });
@@ -53,7 +90,11 @@ redis.defineCommand('seatUnsell', {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const seatKeys = (showtimeId, seatIds) => seatIds.map((id) => `seat:${showtimeId}:${id}`);
 const newCode = () => crypto.randomBytes(4).toString('hex').toUpperCase();
-const log = (...a) => console.log(new Date().toISOString(), ...a);
+const log = (...a) => console.log(new Date().toISOString(), `[${NAME}]`, ...a);
+const holdValue = (job) => `${job.userId}:${job.holdToken}`;
+const pinnedValue = (job) => `PAYING:${job.holdToken}`;
+const fencingEnabled = async () => (await redis.get('config:fencing_enabled')) !== '0';
+const holdKeys = (job) => [`hold:${job.holdToken}`, `hold:${job.holdToken}:seats`, `userhold:${job.showtimeId}:${job.userId}`];
 
 class BusinessError extends Error {}
 
@@ -115,12 +156,14 @@ async function compensate(bookingId, amount) {
 // ---------------- Thanh toán đơn mới ----------------
 async function releaseHold(job) {
   const keys = seatKeys(job.showtimeId, job.seatIds);
-  const idx = await redis.seatReleaseOwned(keys.length, ...keys, `${job.userId}:${job.holdToken}`);
-  await redis.del(`hold:${job.holdToken}`, `hold:${job.holdToken}:seats`);
+  const idx = await redis.seatReleaseOwned(keys.length, ...keys, holdValue(job), pinnedValue(job));
+  await redis.eval(   // xóa lượt giữ; userhold chỉ xóa nếu vẫn trỏ tới lượt giữ này
+    `redis.call('DEL', KEYS[1], KEYS[2]) if redis.call('GET', KEYS[3]) == ARGV[1] then redis.call('DEL', KEYS[3]) end return 1`,
+    3, ...holdKeys(job), job.holdToken);
   const released = idx.map((i) => job.seatIds[i - 1]);
   if (released.length) {
     emitter.to(`showtime:${job.showtimeId}`).emit('seats_released',
-      { showtimeId: job.showtimeId, seatIds: released, by: 'payment-worker' });
+      { showtimeId: job.showtimeId, seatIds: released, by: NAME });
   }
 }
 
@@ -145,18 +188,33 @@ async function processPayment(job) {
   const pre = await pool.query(
     `SELECT b.status, b.total, s.status AS showtime_status FROM bookings b
        JOIN showtimes s ON s.id = b.showtime_id WHERE b.id = $1`, [job.bookingId]);
-  if (pre.rowCount === 0 || pre.rows[0].status !== 'PENDING') {
-    log(`[SKIP] booking ${job.bookingId} đã xử lý trước đó (${pre.rows[0]?.status || 'không tồn tại'})`);
+  const status = pre.rows[0]?.status;
+  if (status !== 'PENDING') {
+    log(`[SKIP] booking ${job.bookingId} đã xử lý trước đó (${status || 'không tồn tại'})`);
+    // Đơn đã bị đánh FAILED (vd. job dọn đơn quá hạn) mà lần giao trước đã lỡ trừ tiền → hoàn lại
+    if (status === 'FAILED') await compensate(job.bookingId, pre.rows[0].total).catch(() => {});
     return;
   }
   if (pre.rows[0].showtime_status !== 'scheduled') throw new BusinessError('Suất chiếu đã bị hủy');
+  log(`[START] booking ${job.bookingId} ghế ${job.seatIds.join(',')}`);
 
-  // Trừ tiền (idempotent theo bookingId: giao lại job cũng không trừ hai lần)
+  const fencing = await fencingEnabled();
+  const keys = seatKeys(job.showtimeId, job.seatIds);
+  // Bước 1: GHIM khóa – kể từ đây không ai giữ được các ghế này. Thất bại → chưa trừ tiền.
+  if (fencing) {
+    const bad = await redis.seatPin(keys.length, ...keys, holdValue(job), pinnedValue(job), PIN_TTL);
+    if (bad !== 0) {
+      throw new BusinessError('Hết thời gian giữ ghế trước khi kịp thanh toán, ghế đã thuộc về người khác (chưa trừ tiền)');
+    }
+  }
+
+  // Bước 2: trừ tiền (idempotent theo bookingId: giao lại job cũng không trừ hai lần)
   const charge = await gatewayCommand('charges', `charge-${job.bookingId}`,
     { amount: pre.rows[0].total, reference: job.bookingId });
   if (charge.status !== 'succeeded') throw new BusinessError('Thẻ bị từ chối');
   await pool.query('UPDATE bookings SET payment_ref = $2 WHERE id = $1', [job.bookingId, charge.id]);
 
+  // Bước 3: ghi vé trong một transaction
   const client = await pool.connect();
   const code = newCode();
   try {
@@ -164,7 +222,21 @@ async function processPayment(job) {
     const b = await client.query('SELECT status FROM bookings WHERE id = $1 FOR UPDATE', [job.bookingId]);
     if (b.rows[0].status !== 'PENDING') {           // Worker khác (hoặc lần giao trước) đã xử lý
       await client.query('ROLLBACK');
+      log(`[SKIP] booking ${job.bookingId} vừa được xử lý ở nơi khác (${b.rows[0].status})`);
+      if (b.rows[0].status === 'FAILED') await compensate(job.bookingId, pre.rows[0].total).catch(() => {});
       return;
+    }
+    // Fencing token: chỉ ghi khi token của đơn LỚN HƠN token lớn nhất đã dùng cho ghế đó
+    if (fencing && Array.isArray(job.fenceTokens) && job.fenceTokens.length === job.seatIds.length) {
+      const f = await client.query(
+        `INSERT INTO seat_fence (showtime_id, seat_id, token)
+         SELECT $1, u.seat_id, u.token FROM unnest($2::int[], $3::bigint[]) AS u(seat_id, token)
+         ON CONFLICT (showtime_id, seat_id) DO UPDATE SET token = EXCLUDED.token
+           WHERE seat_fence.token < EXCLUDED.token`,
+        [job.showtimeId, job.seatIds, job.fenceTokens]);
+      if (f.rowCount < job.seatIds.length) {
+        throw new BusinessError('Lượt giữ ghế đã cũ – đã có lượt giữ mới hơn cho ghế này (fencing token bị từ chối)');
+      }
     }
     // UNIQUE (showtime_id, seat_id) WHERE VALID → nếu ghế đã có vé, câu lệnh này lỗi 23505
     await client.query(
@@ -184,11 +256,14 @@ async function processPayment(job) {
     client.release();
   }
 
-  const keys = seatKeys(job.showtimeId, job.seatIds);
-  await redis.seatMarkSold(keys.length, ...keys);
-  await redis.del(`hold:${job.holdToken}`, `hold:${job.holdToken}:seats`);
+  // Bước 4: SOLD trên Redis
+  await redis.seatMarkSold(keys.length, ...keys, fencing ? '1' : '0', holdValue(job), pinnedValue(job));
+  await redis.eval(
+    `redis.call('DEL', KEYS[1], KEYS[2]) if redis.call('GET', KEYS[3]) == ARGV[1] then redis.call('DEL', KEYS[3]) end return 1`,
+    3, ...holdKeys(job), job.holdToken);
+  await redis.incr(`stats:worker:${NAME}`).catch(() => {});
   emitter.to(`showtime:${job.showtimeId}`).emit('seats_sold',
-    { showtimeId: job.showtimeId, seatIds: job.seatIds, by: 'payment-worker' });
+    { showtimeId: job.showtimeId, seatIds: job.seatIds, by: NAME });
   emitter.to(`user:${job.userId}`).emit('booking_result', { bookingId: job.bookingId, status: 'PAID', code });
   log(`[PAID] booking ${job.bookingId} ghế ${job.seatIds.join(',')} mã ${code}`);
 }
@@ -237,7 +312,7 @@ async function processRefund(job) {
     const keys = seatKeys(b.showtime_id, seatIds);
     await redis.seatUnsell(keys.length, ...keys);
     emitter.to(`showtime:${b.showtime_id}`).emit('seats_released',
-      { showtimeId: b.showtime_id, seatIds, by: 'payment-worker', reason: 'cancelled' });
+      { showtimeId: b.showtime_id, seatIds, by: NAME, reason: 'cancelled' });
   }
   emitter.to(`user:${b.user_id}`).emit('booking_result', { bookingId: b.id, status: 'CANCELLED' });
   log(`[CANCELLED] booking ${b.id}: đã hoàn ${b.total}đ, mở bán lại ghế ${seatIds.join(',')}`);
@@ -326,14 +401,20 @@ async function main() {
   }
   await ch.prefetch(5); // mỗi lần nhận tối đa 5 job chưa ACK
 
-  log('[worker] đang chờ job trên hàng đợi "payments" và "refunds"');
+  log('đang chờ job trên hàng đợi "payments" và "refunds"');
+  // Nhịp tim cho trang Vận hành (hạng mục 4: thấy được 2 worker sống/chết)
+  const startedAt = Date.now();
+  const beat = () => redis.set(`node:${NAME}`, JSON.stringify({ name: NAME, kind: 'worker', startedAt, at: Date.now() }), 'EX', 6).catch(() => {});
+  beat();
+  setInterval(beat, 2000);
   await consume(ch, 'payments', processPayment, markFailed);
   await consume(ch, 'refunds', processRefund, markRefundFailed);
   await consumeDlq(ch, 'payments.dlq', (job) => markFailed(job, 'Lỗi hệ thống khi thanh toán, đã thử nhiều lần'));
   await consumeDlq(ch, 'refunds.dlq', (job) => markRefundFailed(job, 'Lỗi hệ thống khi hoàn tiền, đã thử nhiều lần'));
 
   const shutdown = async () => {
-    log('[worker] dừng');
+    log('dừng');
+    await redis.del(`node:${NAME}`).catch(() => {});
     await ch.close().catch(() => {});
     await conn.close().catch(() => {});
     process.exit(0);

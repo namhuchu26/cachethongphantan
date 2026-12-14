@@ -30,25 +30,22 @@ File này ghi lại mọi thứ đã làm trong dự án, để lần sau mở r
 
 ## 3. Trạng thái hiện tại
 
-**Đã chạy được toàn bộ hệ thống và đã kiểm thử (03/11/2026).**
+**Cập nhật 14/12/2026 – xong giai đoạn 0, 1, 2 trên một máy (nhánh `hoan-thien-san-pham`).**
+Kế hoạch 6 giai đoạn: https://claude.ai/artifact/SwfhrePg7Uvg1oWQSCVLG1
 
-- [x] Chọn đề tài, viết tài liệu đề tài (Claude Doc + `detai.docx`)
-- [x] Hạ tầng Docker Compose: 9 container (nginx, 3 booking, redis, postgres, rabbitmq, payment-worker, expiry-listener)
-- [x] Database schema + dữ liệu mẫu (3 phim, 2 phòng: 100 và 96 ghế, 6 suất chiếu)
-- [x] Khóa ghế phân tán bằng Lua script trên Redis (giữ / nhả / gia hạn / đánh dấu đã bán) + chế độ "tắt khóa" để demo lỗi
-- [x] REST API đầy đủ + JWT + header `X-Served-By`
-- [x] Thanh toán bất đồng bộ qua RabbitMQ: durable queue, ACK thủ công, retry 3 lần, dead-letter queue, idempotency
-- [x] Realtime: Socket.IO + Redis adapter (giữa các server) + Redis emitter (từ worker/listener)
-- [x] Expiry Listener: ghế hết hạn tự báo về trống
-- [x] Frontend: trang phim, sơ đồ ghế (đếm ngược, thanh toán, vé), dashboard demo
-- [x] **Bấm ghế là giữ ngay** + chọn nhiều ghế gộp vào một lượt giữ (tối đa 8), bấm lại để bỏ từng ghế; khách khác thấy tức thì
-- [x] Tài liệu đề tài (Claude Doc + `detai.docx`) đã cập nhật khớp code, thêm mục 13 "Khác biệt thiết kế/cài đặt"
-- [x] Script kiểm thử tải `loadtest/rush.js`
-- [x] 8 unit test cho khóa ghế – pass
-- [ ] Viết báo cáo cuối kỳ (dùng `detai.docx` làm khung, thêm số liệu đo ở mục 4)
-- [ ] Làm slide thuyết trình
-- [ ] Tập demo trên máy sẽ dùng khi bảo vệ
-- [ ] (Tùy chọn, điểm cộng) Redis Sentinel/Redlock, bầu leader cho worker, Saga, Prometheus + Grafana
+| Giai đoạn | Nội dung | Trạng thái |
+| --- | --- | --- |
+| 0 | Sửa nền S1–S10 | ✅ (S8: còn thiếu 3 ảnh `docs/*.png`, phải xuất tay từ draw.io) |
+| 1 | Sản phẩm F1–F7: tài khoản 3 vai, Vé của tôi, QR + soát vé, quản trị, hủy vé/Saga, báo cáo, cổng thanh toán giả lập | ✅ |
+| 2 | Chịu lỗi trong code: Outbox, rate limit + `.env`, ghim khóa + fencing token, 2 worker + 2 listener bầu leader + đồng hồ chung | ✅ 14/12/2026 |
+| 3 | Redis Sentinel (D7) + RabbitMQ 3 nút quorum queue (D8) | ⏭ tiếp theo |
+| 4 | Cụm giả lập 3 nhóm trên máy này + Patroni/etcd (D11) + giám sát | chưa làm (cần tăng RAM Docker) |
+| 5 | Lên 3 máy Windows thật qua Tailscale (D10) | chưa làm |
+
+Hệ thống hiện có **12 container**: nginx, booking-1/2/3, redis, postgres, rabbitmq, payment-gateway, payment-worker-1/2, expiry-listener-1/2.
+Kiểm thử: 16 unit + 21 tích hợp + 3 kịch bản chịu lỗi (D16–D18) + tải D2 – tất cả đạt.
+
+Còn lại ngoài kế hoạch kỹ thuật: báo cáo cuối kỳ, slide, tập demo, xuất 3 ảnh sơ đồ.
 
 ## 4. Kết quả kiểm thử đã đo (máy hiện tại, 03/11/2026)
 
@@ -98,6 +95,17 @@ Các điểm dưới đây khác thiết kế ban đầu. **Tài liệu đề t�
 ---
 
 ## Nhật ký
+
+### 14/12/2026 (lần 13) – Làm xong giai đoạn 2 (chịu lỗi trong code)
+- Commit giai đoạn 0 + 1 + giao diện (`458d81e`) trước khi làm tiếp.
+- **Hạng mục 1 – Transactional Outbox:** bảng `outbox`; `createBooking` ghi đơn + job trong một transaction, gửi ngay sau commit; mọi bản Booking chạy relay 2 giây/lần (`FOR UPDATE SKIP LOCKED`, dòng cũ hơn 5 giây); job dọn đơn PENDING quá 10 phút → FAILED + nhả ghế. Hủy vé / thử hoàn tiền lại cũng đi qua outbox (cùng lỗi ghi kép). Nút "Làm sập bản Booking sau khi ghi đơn" (`ALLOW_CHAOS=1`) → demo D19. Lỗi gửi RabbitMQ không còn làm đơn FAILED + 503: đơn vẫn 202, relay gửi sau.
+- **Hạng mục 2:** phân quyền đã có từ F1. Thêm rate limit phân tán (`middleware/rateLimit.js`, cửa sổ 1 giây theo giờ Redis: giữ ghế 10/s, thanh toán 5/s); **mỗi người một lượt giữ mỗi suất** (key `userhold:`, giữ ghế không kèm holdToken thì gộp vào lượt đang mở – trong Lua); mật khẩu và secret chuyển sang `.env` (`.env.example` commit, `.env` bị ignore; compose báo lỗi nếu thiếu).
+- **Hạng mục 3:** fencing token = max(bộ đếm + 1, giây Redis × 1000) – làm luôn điều chỉnh của giai đoạn 3 để token không lùi khi failover. Token lưu trong lượt giữ, đơn (`bookings.fence_tokens`) và job. Worker: ghim khóa (`PAYING:{token}`, 60 giây) → trừ tiền → transaction ghi `seat_fence` chỉ khi token lớn hơn → vé → SOLD. Khóa đã hết hạn mà chưa ai giữ lại thì vẫn cho ghim (không có ai hợp lệ hơn) → D5 vẫn PAID. Cờ bật/tắt fencing + "gia hạn khi thanh toán" trên trang Vận hành. Worker gặp đơn đã FAILED mà lỡ trừ tiền → hoàn tiền.
+- **Hạng mục 4:** `payment-worker-1/2`, `expiry-listener-1/2`. Listener bầu leader bằng lease (`leader:expiry`, 10 giây, gia hạn 3 giây; tắt êm thì trả lease). Quét đối chiếu: Lua giữ ghế ghi ghế vào tập `expiry:known`, mọi nơi đã tự báo "ghế trống" thì xóa khỏi tập, leader duyệt tập 30 giây/lần + khi vừa lên leader (kiểm tra + xóa trong một Lua). Đồng hồ chung: hết hạn lượt giữ tính bằng `TIME` trong Lua; API trả `ttlMs`, trình duyệt đếm ngược theo đó; `iatMs` của JWT và mốc thu hồi cũng dùng giờ Redis. Trang Vận hành có thẻ worker/listener (★ LEADER), outbox, 429, số ghế báo lại.
+- **Database cũ không bị xóa:** chạy `db/migrations/002-giai-doan-2.sql` + đổi mật khẩu Postgres/RabbitMQ cho khớp `.env`.
+- **Kiểm thử:** 16/16 unit (thêm 4: đồng hồ Redis, một lượt giữ mỗi suất, fencing tăng dần, ghim khóa); 21/21 tích hợp (thêm `tests/giai-doan-2.test.mjs`: outbox làm sập thật một bản → 502 → bấm lại → PAID nhờ relay; rate limit 429 đến từ ≥ 2 bản; gộp lượt giữ; ttlMs; phân quyền; nhịp tim). Kịch bản `scenarios/` (dùng docker): **D16** fencing TẮT → An (khóa hết hạn) lấy mất ghế của Bình, BẬT → An FAILED không bị trừ tiền, Bình PAID; **D17** `docker kill` leader → bản kia lên thay sau 9,6 giây, tắt cả 2 listener lúc ghế hết hạn → bật lại được báo bù; **D18** `docker kill` worker giữa lúc trừ tiền → bản kia PAID, cổng chỉ 1 lệnh trừ. Tải D2: BẬT khóa 100/100 ghế, 0 trùng, ~950 request/giây, p50/p95 ≈ 150/550 ms; TẮT khóa 17 ghế trùng.
+- **Sửa phát hiện khi đo:** (1) suất mẫu 1 đã qua giờ chiếu (seed tạo theo giờ lúc khởi tạo DB) → `rush.js` tự tạo suất riêng "Kiểm thử tải" (phim ẩn, Phòng 1); (2) `rush.js` đếm sai "trùng" khi một người bấm lại ghế của chính mình (giờ được gộp vào lượt giữ, trả 201) → nay đếm số NGƯỜI khác nhau mỗi ghế, chỉ tính ghế có trong `addedSeatIds`.
+- CI: tạo `.env` từ mẫu, test tích hợp chạy tuần tự (`--test-concurrency=1`), thêm bước `npm run scenarios`.
 
 ### 03/12/2026 (lần 12) – Làm lại giao diện
 - Hệ thống giao diện mới trong `frontend/assets/style.css`: font Be Vietnam Pro, bộ màu nền tối + điểm nhấn vàng, icon SVG nội tuyến (`App.icon`), poster tự sinh theo tên phim khi chưa có ảnh (`App.poster`), toast (`App.toast`), header dính có menu người dùng và nút menu cho điện thoại.

@@ -19,7 +19,10 @@ jobs:
         with:
           node-version: 20
 
-      - name: Dựng hệ thống (10 container)
+      - name: Tạo file .env từ mẫu (CI dùng giá trị mẫu)
+        run: cp .env.example .env
+
+      - name: Dựng hệ thống (12 container)
         run: docker compose up -d --build --wait --wait-timeout 300
 
       - name: Unit test – khóa ghế với Redis thật
@@ -33,6 +36,9 @@ jobs:
 
       - name: Kiểm thử tải D2 – 5.000 request vào 100 ghế, phải 0 ghế trùng
         run: node loadtest/rush.js --users 50 | tee loadtest.log && grep -q "Ghế bị giữ TRÙNG      : 0" loadtest.log
+
+      - name: Kịch bản chịu lỗi D16–D18 – fencing, bầu leader listener, worker chết giữa chừng
+        run: npm run scenarios
 
       - name: Log khi lỗi
         if: failure()

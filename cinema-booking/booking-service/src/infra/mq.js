@@ -46,6 +46,7 @@ async function connectMq() {
   await assertTopology(channel);
 }
 
+/** Gửi job và chờ RabbitMQ xác nhận đã nhận (publisher confirm). Chỉ outbox gọi hàm này. */
 function publish(queue, job, messageId) {
   if (!channel) return Promise.reject(new Error('Chưa kết nối RabbitMQ'));
   return new Promise((resolve, reject) => {
@@ -57,8 +58,6 @@ function publish(queue, job, messageId) {
   });
 }
 
-const publishPayment = (job) => publish('payments', job, job.bookingId);
-const publishRefund = (job) => publish('refunds', job, `refund-${job.bookingId}`);
 
 async function queueInfo() {
   const [p, pd, r, rd] = await Promise.all([
@@ -84,4 +83,4 @@ async function closeMq() {
   await conn?.close().catch(() => {});
 }
 
-module.exports = { connectMq, publishPayment, publishRefund, queueInfo, mqHealthy, closeMq };
+module.exports = { connectMq, publish, queueInfo, mqHealthy, closeMq };

@@ -1,6 +1,13 @@
 # Hệ thống đặt vé xem phim phân tán
-# Chạy:  docker compose up -d --build     → mở http://localhost:8080
+# Lần đầu: cp .env.example .env   (mật khẩu, secret – file .env KHÔNG commit)
+# Chạy:    docker compose up -d --build     → mở http://localhost:8080
 # Đổi schema/seed thì tạo lại dữ liệu:  docker compose down -v && docker compose up -d --build
+#
+# Hạng mục 2: mọi mật khẩu / secret đọc từ file .env. Thiếu .env thì compose dừng ngay và báo lỗi
+# thay vì lặng lẽ chạy với mật khẩu mặc định.
+x-db-url: &db-url "postgres://${POSTGRES_USER:?Thiếu file .env - hãy chạy cp .env.example .env}:${POSTGRES_PASSWORD:?Thiếu .env}@postgres:5432/${POSTGRES_DB:-cinema}"
+x-amqp-url: &amqp-url "amqp://${RABBITMQ_USER:?Thiếu .env}:${RABBITMQ_PASSWORD:?Thiếu .env}@rabbitmq:5672"
+
 x-booking: &booking
   build: ./booking-service
   restart: unless-stopped
@@ -8,15 +15,18 @@ x-booking: &booking
   environment: &booking-env
     PORT: "3000"
     REDIS_URL: redis://redis:6379
-    DATABASE_URL: postgres://cinema:cinema@postgres:5432/cinema
-    AMQP_URL: amqp://cinema:cinema@rabbitmq:5672
+    DATABASE_URL: *db-url
+    AMQP_URL: *amqp-url
     GATEWAY_URL: http://payment-gateway:4000
-    JWT_SECRET: ${JWT_SECRET:-doi-thanh-chuoi-bi-mat}
-    QR_SECRET: ${QR_SECRET:-doi-thanh-chuoi-bi-mat-cho-qr}
+    JWT_SECRET: ${JWT_SECRET:?Thiếu .env}
+    QR_SECRET: ${QR_SECRET:?Thiếu .env}
     ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@cinema.local}
-    ADMIN_PASSWORD: ${ADMIN_PASSWORD:-admin123}
-    SEED_DEMO_USERS: "1"
+    ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Thiếu .env}
+    SEED_DEMO_USERS: ${SEED_DEMO_USERS:-1}
     HOLD_TTL_SECONDS: "300"
+    ALLOW_CHAOS: ${ALLOW_CHAOS:-0}                       # 1 = cho phép nút "làm sập bản Booking" (demo D15b)
+    RATE_LIMIT_HOLDS_PER_SEC: ${RATE_LIMIT_HOLDS_PER_SEC:-10}
+    RATE_LIMIT_BOOKINGS_PER_SEC: ${RATE_LIMIT_BOOKINGS_PER_SEC:-5}
   healthcheck:                    # S5: /health kiểm tra cả Redis, PostgreSQL, RabbitMQ
     test: ["CMD", "wget", "-qO-", "http://localhost:3000/health"]
     interval: 5s
@@ -33,16 +43,16 @@ services:
     image: postgres:16-alpine
     container_name: cds-postgres
     environment:
-      POSTGRES_USER: cinema
-      POSTGRES_PASSWORD: cinema
-      POSTGRES_DB: cinema
+      POSTGRES_USER: ${POSTGRES_USER:?Thiếu .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Thiếu .env}
+      POSTGRES_DB: ${POSTGRES_DB:-cinema}
     volumes:
       - ./db/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
       - ./db/seed.sql:/docker-entrypoint-initdb.d/02-seed.sql:ro
       - pgdata:/var/lib/postgresql/data
     ports: ["5433:5432"]
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U cinema -d cinema"]
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 3s
       retries: 20
 
@@ -61,9 +71,9 @@ services:
     image: rabbitmq:3-management-alpine
     container_name: cds-rabbitmq
     environment:
-      RABBITMQ_DEFAULT_USER: cinema
-      RABBITMQ_DEFAULT_PASS: cinema
-    ports: ["15673:15672"]   # trang quản trị RabbitMQ: http://localhost:15673 (cinema/cinema)
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:?Thiếu .env}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?Thiếu .env}
+    ports: ["15673:15672"]   # trang quản trị RabbitMQ: http://localhost:15673 (tài khoản trong .env)
     volumes:
       - mqdata:/var/lib/rabbitmq
     healthcheck:
@@ -100,14 +110,17 @@ services:
       interval: 5s
       retries: 10
 
-  payment-worker:
+  # Hạng mục 4: 2 bản Payment Worker. RabbitMQ chia job cho cả hai; bản chết giữa chừng thì job
+  # chưa ACK được giao lại cho bản còn lại.
+  payment-worker-1: &worker
     build: ./payment-worker
-    container_name: payment-worker
+    container_name: payment-worker-1
     restart: unless-stopped
-    environment:
+    environment: &worker-env
+      WORKER_NAME: payment-worker-1
       REDIS_URL: redis://redis:6379
-      DATABASE_URL: postgres://cinema:cinema@postgres:5432/cinema
-      AMQP_URL: amqp://cinema:cinema@rabbitmq:5672
+      DATABASE_URL: *db-url
+      AMQP_URL: *amqp-url
       GATEWAY_URL: http://payment-gateway:4000
       GATEWAY_TIMEOUT_MS: "5000"
     depends_on:
@@ -116,14 +129,28 @@ services:
       rabbitmq: { condition: service_healthy }
       payment-gateway: { condition: service_healthy }
 
-  expiry-listener:
+  payment-worker-2:
+    <<: *worker
+    container_name: payment-worker-2
+    environment: { <<: *worker-env, WORKER_NAME: payment-worker-2 }
+
+  # Hạng mục 4: 2 bản Expiry Listener, bầu leader bằng lease trên Redis – chỉ leader phát sự kiện.
+  expiry-listener-1: &listener
     build: ./expiry-listener
-    container_name: expiry-listener
+    container_name: expiry-listener-1
     restart: unless-stopped
     environment:
+      LISTENER_NAME: expiry-listener-1
       REDIS_URL: redis://redis:6379
     depends_on:
       redis: { condition: service_healthy }
+
+  expiry-listener-2:
+    <<: *listener
+    container_name: expiry-listener-2
+    environment:
+      LISTENER_NAME: expiry-listener-2
+      REDIS_URL: redis://redis:6379
 
   nginx:
     image: nginx:alpine

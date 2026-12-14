@@ -100,13 +100,14 @@ test('Sơ đồ ghế: lối đi, ghế hỏng, không lộ tên người giữ 
   assert.equal(map.seats.length, 24); // 3 × 8 ghế (cột 5 là lối đi)
   assert.equal(map.seats.find((s) => s.label === 'C1').status, 'broken');
   assert.equal((await hold(an.token, stLater, [seatId('C1')])).status, 409);
-  ok(await hold(an.token, stLater, [seatId('B2')]), 201);
+  const h = ok(await hold(an.token, stLater, [seatId('B2')]), 201);
   const forBinh = await seatMap(stLater, binh.token);
   const b2 = forBinh.seats.find((s) => s.label === 'B2');
   assert.equal(b2.status, 'held');
   assert.equal(b2.holder, undefined);
   assert.equal((await seatMap(stLater, an.token)).seats.find((s) => s.label === 'B2').status, 'mine');
   assert.equal((await hold(binh.token, stLater, [seatId('B2')])).status, 409); // khóa phân tán
+  ok(await api(`/holds/${h.holdToken}`, { method: 'DELETE', token: an.token }));   // trả ghế cho test sau
 });
 
 test('S1: thêm ghế song song vào một lượt giữ – đơn có đủ mọi ghế', async () => {

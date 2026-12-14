@@ -10,6 +10,7 @@ const { initRealtime, closeRealtime } = require('./realtime/socket');
 const { startHeartbeat } = require('./services/adminService');
 const { bootstrapUsers } = require('./services/authService');
 const { startCatalogListener } = require('./services/catalogService');
+const { startOutboxLoops } = require('./services/outbox');
 const routes = require('./routes');
 
 let shuttingDown = false;
@@ -65,6 +66,7 @@ async function main() {
   server.headersTimeout = 66000;
   initRealtime(server);
   const heartbeat = startHeartbeat();
+  const stopOutbox = startOutboxLoops();   // hạng mục 1: relay outbox + dọn đơn PENDING quá hạn
   server.listen(config.port, () => console.log(`[${config.serverName}] listening on :${config.port}`));
 
   // S4: TẮT ÊM. Trước đây nhận SIGTERM là thoát ngay → request đang xử lý (vd. đang thanh toán)
@@ -75,6 +77,7 @@ async function main() {
     shuttingDown = true;
     console.log(`[${config.serverName}] ${signal}: đang tắt êm…`);
     clearInterval(heartbeat);
+    await stopOutbox();
     await redis.del(`server:${config.serverName}`).catch(() => {});
     const force = setTimeout(() => { console.log('quá thời gian chờ, thoát'); process.exit(0); }, config.shutdownTimeoutMs);
     force.unref();

@@ -34,6 +34,10 @@ function toShowtime(showtimeId, event, payload) {
   if (io) io.to(`showtime:${showtimeId}`).emit(event, { ...payload, showtimeId, by: config.serverName });
 }
 
+function toUser(userId, event, payload) {
+  if (io) io.to(`user:${userId}`).emit(event, payload);
+}
+
 /** S4: ngắt mọi WebSocket của bản này để trình duyệt tự nối lại sang bản Booking khác.
  *  Không dùng io.close() vì nó gọi http.Server#close (cắt cả kết nối HTTP đang nhận request). */
 function closeRealtime() {
@@ -42,4 +46,4 @@ function closeRealtime() {
   io.engine.close();
 }
 
-module.exports = { initRealtime, toShowtime, closeRealtime };
+module.exports = { initRealtime, toShowtime, toUser, closeRealtime };

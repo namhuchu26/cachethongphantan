@@ -25,10 +25,20 @@ module.exports = {
   // Quy tắc đặt vé
   defaultHoldTtl: num(process.env.HOLD_TTL_SECONDS, 300),
   maxSeatsPerHold: 8,
-  paymentExtendSeconds: 120,                                     // gia hạn khóa khi bắt đầu thanh toán
+  paymentExtendSeconds: num(process.env.PAYMENT_EXTEND_SECONDS, 120), // gia hạn khóa khi bắt đầu thanh toán (đổi lúc chạy ở trang Vận hành)
   bookingCutoffMinutes: num(process.env.BOOKING_CUTOFF_MINUTES, 15), // S3: ngừng bán trước giờ chiếu
   cancelBeforeHours: num(process.env.CANCEL_BEFORE_HOURS, 2),        // F5: khách hủy trước giờ chiếu
   cleaningMinutes: num(process.env.CLEANING_MINUTES, 15),            // F4: dọn phòng giữa hai suất
+
+  // Hạng mục 1: Outbox
+  outboxRelayMs: num(process.env.OUTBOX_RELAY_MS, 2000),          // vòng relay chạy mỗi 2 giây
+  outboxMinAgeSeconds: num(process.env.OUTBOX_MIN_AGE_SECONDS, 5), // chỉ gửi thay dòng cũ hơn 5 giây
+  pendingTimeoutMinutes: num(process.env.PENDING_TIMEOUT_MINUTES, 10), // đơn PENDING quá lâu → FAILED
+  allowChaos: process.env.ALLOW_CHAOS === '1',                     // cho phép nút "làm sập bản Booking" để demo
+
+  // Hạng mục 2: giới hạn tốc độ (đếm chung trên Redis cho mọi bản)
+  rateLimitHoldsPerSec: num(process.env.RATE_LIMIT_HOLDS_PER_SEC, 10),
+  rateLimitBookingsPerSec: num(process.env.RATE_LIMIT_BOOKINGS_PER_SEC, 5),
 
   catalogCacheTtlMs: 60000, // F4: lưới an toàn nếu lỡ mất tin "catalog_changed"
   shutdownTimeoutMs: 10000, // S4: quá thời gian này thì thoát hẳn
