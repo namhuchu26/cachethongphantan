@@ -26,17 +26,17 @@ jobs:
         run: docker compose up -d --build --wait --wait-timeout 300
 
       - name: Unit test – khóa ghế với Redis thật (chạy trong container, nối qua Sentinel)
-        run: npm run test:unit
+        run: node scripts/ci-step.mjs "Unit test" npm run test:unit
 
       - name: Test tích hợp – cả hệ thống qua Nginx
-        run: npm run test:integration
+        run: node scripts/ci-step.mjs "Test tích hợp" npm run test:integration
 
       - name: Kiểm thử tải D2 – 5.000 request vào 100 ghế, phải 0 ghế trùng
         run: |
           node loadtest/rush.js --users 50 | tee loadtest.log && grep -q "Ghế bị giữ TRÙNG      : 0" loadtest.log
 
       - name: Kịch bản chịu lỗi D7, D8, D16–D18 – Redis failover, RabbitMQ mất nút, fencing, bầu leader, worker chết
-        run: npm run scenarios
+        run: node scripts/ci-step.mjs "Kịch bản chịu lỗi" npm run scenarios
 
       - name: Log khi lỗi
         if: failure()
