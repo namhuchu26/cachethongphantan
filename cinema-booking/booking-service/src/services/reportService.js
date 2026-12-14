@@ -11,10 +11,17 @@ const { check } = require('../errors');
 
 const TZ = 'Asia/Ho_Chi_Minh';
 
+// Ngày theo giờ Việt Nam (YYYY-MM-DD). Trước đây dùng toISOString() = ngày theo giờ UTC: từ 00:00 tới
+// 07:00 sáng giờ Việt Nam, "hôm nay" theo UTC vẫn là hôm qua → báo cáo mặc định bỏ sót toàn bộ doanh
+// thu của hôm nay (lộ ra khi CI chạy lúc 01:07 sáng giờ Việt Nam).
+const vnDate = (d) => new Intl.DateTimeFormat('en-CA', { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit' }).format(d);
+
 function range(query) {
   const to = query.to ? check.date(query.to, 'Đến ngày') : new Date();
   const from = query.from ? check.date(query.from, 'Từ ngày') : new Date(to.getTime() - 29 * 86400000);
-  return { from: from.toISOString().slice(0, 10), to: to.toISOString().slice(0, 10) };
+  // Ngày người dùng chọn ("2026-12-15") giữ nguyên; mặc định tính theo giờ Việt Nam
+  const day = (v, d) => (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v) ? v : vnDate(d));
+  return { from: day(query.from, from), to: day(query.to, to) };
 }
 
 async function report(query) {
