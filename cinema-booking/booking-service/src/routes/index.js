@@ -64,7 +64,7 @@ router.delete('/holds/:token', requireUser, holdLimit, wrap(async (req, res) =>
 
 // ---------- Thanh toán ----------
 router.post('/bookings', requireUser, rateLimit('bookings', config.rateLimitBookingsPerSec), wrap(async (req, res) => {
-  const { booking, duplicate } = await bookings.createBooking(req.user, req.body?.holdToken, req.get('idempotency-key'));
+  const { booking, duplicate } = await bookings.createBooking(req.user, req.body?.holdToken, req.get('idempotency-key'), req.id);
   res.status(202).json({ ...booking, duplicate });
 }));
 router.get('/bookings/:id', requireUser, wrap(async (req, res) => res.json(await bookings.getBooking(req.user, req.params.id))));

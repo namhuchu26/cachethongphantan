@@ -4,11 +4,20 @@
   "private": true,
   "description": "Lay don thanh toan / hoan tien tu RabbitMQ, goi cong thanh toan, ghi ve vao PostgreSQL",
   "main": "src/worker.js",
-  "scripts": { "start": "node src/worker.js" },
+  "scripts": {
+    "start": "node src/worker.js"
+  },
   "dependencies": {
+    "@opentelemetry/api": "1.10.0",
+    "@opentelemetry/auto-instrumentations-node": "0.84.1",
+    "@opentelemetry/exporter-trace-otlp-http": "0.302.0",
+    "@opentelemetry/resources": "3.1.2",
+    "@opentelemetry/sdk-node": "0.302.0",
+    "@opentelemetry/semantic-conventions": "1.45.0",
     "@socket.io/redis-emitter": "5.1.0",
     "amqplib": "0.10.4",
     "ioredis": "5.4.1",
-    "pg": "8.13.1"
+    "pg": "8.13.1",
+    "prom-client": "15.1.3"
   }
 }

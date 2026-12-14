@@ -9,6 +9,7 @@
 // → nguyên tử, không bao giờ để lại bộ đếm không có hạn.
 const { redis } = require('../infra/redis');
 const { HttpError } = require('../errors');
+const metrics = require('../metrics');
 
 redis.defineCommand('rateHit', {
   numberOfKeys: 1,
@@ -32,6 +33,7 @@ function rateLimit(name, perSecond) {
       const n = await redis.rateHit(`rl:${name}:${who}`);
       if (n > perSecond) {
         redis.incr('stats:rate_limited').catch(() => {});
+        if (name === 'holds') metrics.holds.inc({ result: 'rate_limited' });
         res.set('Retry-After', '1');
         return next(new HttpError(429, `Thao tác quá nhanh (tối đa ${perSecond} lần/giây), hãy thử lại sau giây lát`));
       }

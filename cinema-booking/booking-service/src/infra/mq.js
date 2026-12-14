@@ -121,6 +121,7 @@ function publish(queue, job, messageId) {
       persistent: true,                 // RabbitMQ ghi xuống đĩa, khởi động lại không mất
       contentType: 'application/json',
       messageId,
+      correlationId: job.requestId || undefined,   // giai đoạn 4: correlation ID trong thuộc tính tin nhắn
     }, (err) => (err ? reject(err) : resolve()));
   }), config.publishTimeoutMs, 'RabbitMQ chưa xác nhận');
 }

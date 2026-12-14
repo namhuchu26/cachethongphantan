@@ -25,7 +25,10 @@
 // Hạng mục 4: chạy 2 bản (payment-worker-1, -2). RabbitMQ chia job cho cả hai; job chưa ACK của
 // bản chết được giao lại cho bản còn sống. Kiểm tra trạng thái + SELECT … FOR UPDATE + idempotency
 // key ở cổng thanh toán làm cho lần xử lý thứ hai (nếu có) không có tác dụng.
+require('./tracing');                    // giai đoạn 4: OpenTelemetry – nạp trước mọi thư viện khác
 const amqp = require('amqplib');
+const http = require('http');
+const promClient = require('prom-client');
 const crypto = require('crypto');
 const Redis = require('ioredis');
 const { Emitter } = require('@socket.io/redis-emitter');
@@ -55,6 +58,23 @@ function redisArgs() {
 const AMQP_URLS = (process.env.AMQP_URLS || process.env.AMQP_URL || 'amqp://localhost:5672').split(',').map((u) => u.trim()).filter(Boolean);
 const QUORUM = { 'x-queue-type': 'quorum' };
 const redis = new Redis(...redisArgs());
+
+// ---------------- Số liệu cho Prometheus (giai đoạn 4, hạng mục 7) – GET :9101/metrics ----------------
+const metrics = new promClient.Registry();
+metrics.setDefaultLabels({ server: NAME });
+promClient.collectDefaultMetrics({ register: metrics });
+const jobsTotal = new promClient.Counter({
+  name: 'cinema_worker_jobs_total', help: 'Job đã xử lý theo hàng đợi và kết quả',
+  labelNames: ['queue', 'result'], registers: [metrics],
+});
+const jobSeconds = new promClient.Histogram({
+  name: 'cinema_worker_job_duration_seconds', help: 'Thời gian xử lý một job (từ lúc nhận tới lúc ACK)',
+  labelNames: ['queue'], buckets: [0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30], registers: [metrics],
+});
+http.createServer(async (req, res) => {
+  if (req.url !== '/metrics') { res.writeHead(404).end(); return; }
+  res.writeHead(200, { 'Content-Type': metrics.contentType }).end(await metrics.metrics());
+}).listen(Number(process.env.METRICS_PORT || 9101));
 const emitter = new Emitter(redis);   // phát sự kiện Socket.IO tới mọi Booking Server qua Redis
 redis.on('error', (e) => log('[redis]', e.message));
 
@@ -195,7 +215,7 @@ async function markFailed(job, reason) {
   await releaseHold(job);
   emitter.to(`user:${job.userId}`).emit('booking_result',
     { bookingId: job.bookingId, status: 'FAILED', error: finalReason });
-  log(`[FAILED] booking ${job.bookingId}: ${finalReason}`);
+  log(`[FAILED] booking ${job.bookingId}: ${finalReason} rid=${job.requestId || '-'}`);
 }
 
 async function processPayment(job) {
@@ -217,7 +237,7 @@ async function processPayment(job) {
     return;
   }
   if (pre.rows[0].showtime_status !== 'scheduled') throw new BusinessError('Suất chiếu đã bị hủy');
-  log(`[START] booking ${job.bookingId} ghế ${job.seatIds.join(',')}`);
+  log(`[START] booking ${job.bookingId} ghế ${job.seatIds.join(',')} rid=${job.requestId || '-'}`);
 
   const fencing = await fencingEnabled();
   const keys = seatKeys(job.showtimeId, job.seatIds);
@@ -286,7 +306,7 @@ async function processPayment(job) {
   emitter.to(`showtime:${job.showtimeId}`).emit('seats_sold',
     { showtimeId: job.showtimeId, seatIds: job.seatIds, by: NAME });
   emitter.to(`user:${job.userId}`).emit('booking_result', { bookingId: job.bookingId, status: 'PAID', code });
-  log(`[PAID] booking ${job.bookingId} ghế ${job.seatIds.join(',')} mã ${code}`);
+  log(`[PAID] booking ${job.bookingId} ghế ${job.seatIds.join(',')} mã ${code} rid=${job.requestId || '-'}`);
 }
 
 // ---------------- Hoàn tiền khi hủy vé (F5, Saga) ----------------
@@ -379,19 +399,24 @@ function consume(ch, queue, handle, onBusinessError) {
       return;
     }
     const retries = Number(msg.properties.headers?.['x-retries'] || 0);
+    const done = jobSeconds.startTimer({ queue });
+    const result = (r) => { jobsTotal.inc({ queue, result: r }); done(); };
     try {
       await handle(job);
       safe(() => ch.ack(msg));                       // CHỈ ack khi đã ghi xong
+      result('ok');
     } catch (err) {
       if (err instanceof BusinessError) {            // lỗi nghiệp vụ: không thử lại
         await onBusinessError(job, err.message).catch((e) => log(`[${queue}] xử lý lỗi thất bại:`, e.message));
         safe(() => ch.ack(msg));
+        result('failed');
       } else if (isDbOutage(err) || /MaxRetriesPerRequest|Connection is closed|READONLY|All sentinels/.test(err.message)) {
         // Giai đoạn 4: PostgreSQL/Redis đang chuyển bản chính (~30 giây). Không phải lỗi của đơn → chờ rồi
         // trả lại hàng đợi, KHÔNG tính vào số lần thử (nếu tính, đơn sẽ vào DLQ và bị FAILED oan).
         log(`[CHỜ HẠ TẦNG] ${queue} ${job.bookingId}: ${err.message} → thử lại sau 3 giây`);
         await sleep(3000);
         safe(() => ch.nack(msg, false, true));
+        result('infra_wait');
       } else if (retries < MAX_RETRIES) {            // lỗi tạm thời (DB/Redis/cổng chập chờn): thử lại
         log(`[RETRY ${retries + 1}/${MAX_RETRIES}] ${queue} ${job.bookingId}: ${err.message}`);
         await sleep(2000);
@@ -405,9 +430,11 @@ function consume(ch, queue, handle, onBusinessError) {
         } catch (e) {
           log(`[RETRY] không gửi lại được (${e.message}) – để RabbitMQ giao lại`);
         }
+        result('retry');
       } else {                                       // thử mãi không được → dead-letter queue
         log(`[DEAD-LETTER] ${queue} ${job.bookingId}: ${err.message}`);
         safe(() => ch.nack(msg, false, false));
+        result('dead_letter');
       }
     }
   }, { noAck: false });

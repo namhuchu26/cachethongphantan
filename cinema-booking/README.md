@@ -12,6 +12,11 @@ Giai đoạn 2 (chịu lỗi trong code): **Transactional Outbox** (đơn đã g
 Giai đoạn 3 (hạ tầng chịu lỗi): **Redis 1 master + 2 replica với 3 Sentinel** tự bầu master mới khi master chết,
 và **cụm RabbitMQ 3 nút với quorum queue** (Raft) – chết 1 nút không mất tin, không ngừng nhận thanh toán.
 
+Giai đoạn 4 (cụm 3 máy): **bản cụm giả lập 3 máy** ngay trên một máy – mỗi máy chạy một thành viên của mọi cụm
+(Nginx, Booking, Worker, Listener, Redis + Sentinel, RabbitMQ, **PostgreSQL + Patroni**, **etcd**). PostgreSQL tự bầu
+bản chính khi máy giữ nó chết, không mất vé đã bán. **Giám sát**: Prometheus + Grafana, correlation ID, tracing
+OpenTelemetry + Jaeger. Có hai bản chạy: **bản một máy** (`docker-compose.yml`, dự phòng, CI) và **bản cụm** (`cluster/`).
+
 Sơ đồ kiến trúc, luồng đặt vé và vòng đời ghế: `../docs/so-do-du-an.drawio` (mở bằng https://app.diagrams.net
 hoặc extension "Draw.io Integration" của VS Code). Kế hoạch hoàn thiện: xem `../docs/agent.md`.
 
@@ -30,7 +35,34 @@ Máy đã có `.env` từ giai đoạn 2 thì thêm 2 dòng `REDIS_PASSWORD=…`
 Thiếu `.env` thì `docker compose` dừng ngay và báo lỗi.
 
 Đổi `db/schema.sql` hoặc `db/seed.sql` thì phải tạo lại dữ liệu: `docker compose down -v && docker compose up -d --build --wait`.
-Muốn giữ dữ liệu cũ của giai đoạn 1 thì chạy `db/migrations/002-giai-doan-2.sql` (hướng dẫn trong file).
+Muốn giữ dữ liệu cũ thì chạy lần lượt `db/migrations/002-giai-doan-2.sql`, `003-giai-doan-4.sql` (hướng dẫn trong file).
+
+### Bản cụm 3 máy (giai đoạn 4)
+
+```bash
+docker compose stop                      # dừng bản một máy (giữ dữ liệu) – hai bản không nên chạy cùng lúc (4 CPU)
+node cluster/cum.mjs up                  # dựng "ngoài cụm" (cổng thanh toán + giám sát) và 3 máy; ~1–2 phút
+node cluster/cum.mjs status              # trạng thái ~35 container
+node cluster/cum.mjs mat-mang 2          # CẮT MẠNG máy 2 (giống tailscale down) · noi-mang 2 để nối lại
+node cluster/cum.mjs may-chet 2          # tắt hẳn máy 2 · may-song 2 để bật lại
+node cluster/cum.mjs stop                # dừng cả cụm (giữ dữ liệu)
+```
+
+Mỗi "máy" giả lập là một network namespace có **một địa chỉ** (172.29.0.11/12/13), mỗi thành phần một cổng – giống
+một máy Windows có một IP Tailscale. Lên 3 máy thật (giai đoạn 5) chỉ cần sửa `cluster/mayN.env` thành IP Tailscale và
+chạy trên mỗi máy: `docker compose -p cds-mayN --env-file ../.env --env-file mayN.env -f compose.cluster.yml up -d`.
+
+| Địa chỉ (bản cụm) | Nội dung |
+| --- | --- |
+| http://localhost:8081, 8082, 8083 | Trang web qua Nginx của máy 1, 2, 3 (vào máy nào cũng được) |
+| http://localhost:8081/dashboard.html | Vận hành: thêm **bản đồ cụm** (vai trò từng máy) và thẻ PostgreSQL (Patroni) |
+| http://localhost:3300 | **Grafana** – dashboard "CinemaDS – cụm 3 máy": dòng thời gian ai giữ vai trò chính, request/giây, độ trễ, hàng đợi, số lần bầu lại (xem không cần đăng nhập; admin / `GRAFANA_ADMIN_PASSWORD`, mặc định admin) |
+| http://localhost:16686 | **Jaeger** – trace của một lượt đặt vé qua Booking → RabbitMQ → Worker (từng lệnh Redis / SQL / cổng thanh toán) |
+| http://localhost:9090 | Prometheus |
+| http://localhost:15681, 15682, 15683 | Trang quản trị RabbitMQ của máy 1, 2, 3 |
+
+Lần theo một đơn qua mọi máy: response API có `X-Request-Id` và `X-Trace-Id` →
+`node scripts/trace.mjs <request-id hoặc mã đơn>` (gom log mọi container theo thời gian, in link Jaeger).
 
 | Địa chỉ | Nội dung |
 | --- | --- |
@@ -78,7 +110,14 @@ cinema-booking/
 ├── .env.example                          # mẫu mật khẩu / secret → cp sang .env
 ├── db/schema.sql, db/seed.sql            # bảng + dữ liệu mẫu (3 phim, 2 phòng, 7 suất)
 ├── db/migrations/002-giai-doan-2.sql     # chuyển database cũ sang giai đoạn 2, không mất dữ liệu
+├── db/migrations/003-giai-doan-4.sql     # cột request_id (correlation ID)
 ├── redis/start-redis.sh, start-sentinel.sh  # khởi động nút Redis / Sentinel (vai trò nhớ trong volume)
+├── cluster/                              # ★ BẢN CỤM: compose.cluster.yml (dùng chung 3 máy), may1/2/3.env,
+│                                         #   compose.ngoai.yml (cổng thanh toán + giám sát), cum.mjs (điều khiển, cắt mạng)
+├── postgres-patroni/                     # ★ PostgreSQL 16 + Patroni (tự bầu bản chính qua etcd, nhân bản đồng bộ)
+├── monitoring/                           # prometheus.yml, Grafana (nguồn dữ liệu + dashboard sinh bởi gen-dashboard.py)
+├── scripts/trace.mjs                     # lần theo một đơn qua log của mọi container
+├── nginx/cluster.conf.template           # Nginx bản cụm: upstream gồm Booking của cả 3 máy
 ├── rabbitmq/cluster.conf                 # 3 nút tự ghép cụm, pause_minority, tự bổ sung bản sao quorum
 ├── booking-service/
 │   ├── src/index.js                      # khởi động, /health, tắt êm (S4)
@@ -93,7 +132,9 @@ cinema-booking/
 │   ├── src/services/adminCatalogService.js  # quản trị phim, phòng + sơ đồ ghế, suất chiếu
 │   ├── src/services/authService.js, userAdminService.js, adminBookingService.js, reportService.js, audit.js
 │   ├── src/routes/index.js               # toàn bộ REST API
+│   ├── src/infra/db.js                   # ★ bản cụm: tìm bản chính qua Patroni (xác nhận /primary), tự chuyển khi bầu lại
 │   ├── src/infra/redisOptions.js         # ★ nối Redis qua Sentinel (tự sang master mới sau failover)
+│   ├── src/tracing.js, src/metrics.js    # OpenTelemetry (gửi Jaeger), số liệu Prometheus (/metrics)
 │   ├── src/infra/mq.js                   # ★ nối cụm RabbitMQ, tự nối lại sang nút khác, khai báo quorum queue
 │   ├── src/services/infraStatus.js       # trạng thái Redis master / cụm RabbitMQ cho trang Vận hành
 │   └── tests/seatLock.test.js            # 16 unit test khóa ghế / lượt giữ / fencing / ghim (Redis thật)
@@ -103,7 +144,7 @@ cinema-booking/
 ├── frontend/                             # index, login, seats, my-tickets, ticket, account, checkin, admin, dashboard
 ├── tests/integration.test.mjs            # 14 test tích hợp trên cả hệ thống
 ├── tests/giai-doan-2.test.mjs            # 7 test tích hợp giai đoạn 2 (outbox có làm sập thật, rate limit…)
-├── scenarios/                            # kịch bản chịu lỗi cần tắt/bật container: D7, D8, D16, D17, D18
+├── scenarios/                            # kịch bản chịu lỗi cần tắt/bật container: D7, D8, D10, D11, D16, D17, D18
 └── loadtest/rush.js                      # kiểm thử tải 5.000 request vào 100 ghế
 ```
 
@@ -116,6 +157,10 @@ npm run test:all                           # 16 unit test (chạy TRONG booking-
 node loadtest/rush.js                      # D2: 5.000 request vào 100 ghế (lần đầu tự tạo 300 tài khoản khách)
 npm run scenarios                          # D7, D8, D16–D18: tắt/bật container thật (mất khoảng 4 phút)
 ```
+
+Trên **bản cụm**: unit test `docker exec cds-may1-booking npm test`; test tích hợp và kịch bản chạy qua máy 1:
+`BASE_URL=http://localhost:8081 npm run test:integration`, `BASE_URL=http://localhost:8081 npm run scenarios`
+(thêm D10, D11 – chỉ có ở bản cụm; khoảng 15 phút). Kịch bản tự nhận biết đang chạy bản nào.
 
 GitHub Actions (`.github/workflows/test.yml`) chạy toàn bộ những lệnh trên mỗi lần push.
 
@@ -131,6 +176,8 @@ GitHub Actions (`.github/workflows/test.yml`) chạy toàn bộ những lệnh t
 | D6 | Gửi trùng thanh toán | Trang chọn ghế: giữ ghế rồi bấm "Thử gửi trùng thanh toán 2 lần" → 2 request cùng Idempotency-Key chỉ tạo 1 đơn. |
 | D7 | Redis master chết | `node scenarios/d07-redis-failover.mjs`. Hoặc tay: Vận hành xem "Redis master: ★ redis-1" → `docker stop cds-redis-1` (thay bằng master hiện tại) → khoảng 4–6 giây sau thẻ đổi sang master mới, đặt vé vẫn chạy (request chỉ chậm vài giây, không lỗi) → `docker start cds-redis-1` → nó quay lại làm replica. Chạy lại để failover qua lại. |
 | D8 | Nút RabbitMQ chết | `node scenarios/d08-rabbitmq-node.mjs`. Hoặc tay: tắt 2 worker, đặt 3 vé → `docker stop` nút đang là leader của queue payments (xem Vận hành) → leader mới, 3 tin còn nguyên, đặt thêm vé được. Tắt thêm 1 nút → mất đa số: queue ngừng nhận, nhưng API vẫn nhận đơn (nằm trong outbox) → bật lại các nút → relay gửi, bật worker → mọi đơn PAID. |
+| D10 | Một máy bị cắt mạng (bản cụm) | `BASE_URL=http://localhost:8081 node scenarios/d10-mat-mang.mjs` – cắt mạng máy giữ Redis master trong lúc 6 khách đặt vé qua máy khác. Phía đa số tự bầu Redis master, leader queue, bản chính PostgreSQL mới; phía bị cô lập **không ghi được** (Redis `NOREPLICAS`, RabbitMQ tự dừng, PostgreSQL tự hạ xuống chỉ đọc) → không split brain. Làm tay: `node cluster/cum.mjs mat-mang 1`, xem bản đồ cụm + Grafana, `noi-mang 1`. |
+| D11 | Máy giữ PostgreSQL bản chính mất mạng (bản cụm) | `BASE_URL=http://localhost:8081 node scenarios/d11-postgres-failover.mjs` – ~30–38 giây sau Patroni bầu bản chính mới (không ai gõ lệnh), 5 đơn đã PAID trước sự cố vẫn đủ vé, bản cũ tự hạ cấp rồi quay về làm bản phụ. |
 | D12 | Hai cửa soát cùng quét một vé | Mở `checkin.html` ở 2 tab (đăng nhập `staff`), dán cùng một mã QR, bấm gần như cùng lúc → đúng một tab "MỜI VÀO", tab kia "VÉ ĐÃ DÙNG". |
 | D13 | Đổi giá có hiệu lực trên mọi bản | Quản trị → Suất chiếu → Sửa giá → tải lại trang chọn ghế nhiều lần (badge "API: booking-x" đổi) → luôn là giá mới. |
 | D14 | Cổng thanh toán treo | Quản trị → Cổng thanh toán → "Treo" → mua vé → `docker compose logs -f payment-worker`: quá thời gian chờ → hỏi lại cổng → PAID, cổng chỉ có 1 lệnh trừ tiền. |

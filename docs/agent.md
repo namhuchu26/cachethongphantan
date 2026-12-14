@@ -30,7 +30,7 @@ File này ghi lại mọi thứ đã làm trong dự án, để lần sau mở r
 
 ## 3. Trạng thái hiện tại
 
-**Cập nhật 14/12/2026 – xong giai đoạn 0, 1, 2, 3 trên một máy (nhánh `hoan-thien-san-pham`).**
+**Cập nhật 14/12/2026 – xong giai đoạn 0–4 (nhánh `hoan-thien-san-pham`); còn giai đoạn 5 (3 máy thật).**
 Kế hoạch 6 giai đoạn: https://claude.ai/artifact/SwfhrePg7Uvg1oWQSCVLG1
 
 | Giai đoạn | Nội dung | Trạng thái |
@@ -39,12 +39,13 @@ Kế hoạch 6 giai đoạn: https://claude.ai/artifact/SwfhrePg7Uvg1oWQSCVLG1
 | 1 | Sản phẩm F1–F7: tài khoản 3 vai, Vé của tôi, QR + soát vé, quản trị, hủy vé/Saga, báo cáo, cổng thanh toán giả lập | ✅ |
 | 2 | Chịu lỗi trong code: Outbox, rate limit + `.env`, ghim khóa + fencing token, 2 worker + 2 listener bầu leader + đồng hồ chung | ✅ 14/12/2026 |
 | 3 | Redis Sentinel (D7) + RabbitMQ 3 nút quorum queue (D8) | ✅ 14/12/2026 |
-| 4 | Cụm giả lập 3 nhóm trên máy này + Patroni/etcd (D11) + giám sát | ⏭ tiếp theo (Docker hiện 4 CPU / 8 GB) |
-| 5 | Lên 3 máy Windows thật qua Tailscale (D10) | chưa làm |
+| 4 | Cụm giả lập 3 máy trên máy này + Patroni/etcd (D10, D11) + giám sát (Prometheus, Grafana, correlation ID, Jaeger) | ✅ 14/12/2026 |
+| 5 | Lên 3 máy Windows thật qua Tailscale (D10 thật bằng `tailscale down`) | ⏭ tiếp theo – cần 2 máy Windows còn lại |
 
-Hệ thống hiện có **19 container**: nginx, booking-1/2/3, redis-1/2/3, sentinel-1/2/3, postgres, rabbitmq-1/2/3, payment-gateway, payment-worker-1/2, expiry-listener-1/2.
-Còn **một điểm chết duy nhất** ở tầng dữ liệu: PostgreSQL (1 bản) – giai đoạn 4 (Patroni). Nginx cũng 1 bản (giai đoạn 4–5).
-Kiểm thử: 16 unit + 21 tích hợp + 5 kịch bản chịu lỗi (D7, D8, D16–D18) + tải D2 – tất cả đạt.
+Có **hai bản chạy**:
+- **Bản một máy** (`docker-compose.yml`, 19 container, dự phòng + CI): nginx, booking-1/2/3, redis-1/2/3, sentinel-1/2/3, postgres (1 bản), rabbitmq-1/2/3, payment-gateway, payment-worker-1/2, expiry-listener-1/2.
+- **Bản cụm** (`cluster/`, ~35 container): 3 "máy" may1/2/3, mỗi máy 10 container (namespace "máy", nginx, booking, worker, listener, redis, sentinel, rabbitmq, pg+patroni, etcd) + "ngoài cụm" (cổng thanh toán, Prometheus, Grafana, redis_exporter, Jaeger). Không còn điểm chết đơn lẻ nào trong 3 máy.
+Kiểm thử (cả hai bản): 16 unit + 21 tích hợp + kịch bản chịu lỗi (bản một máy 5: D7, D8, D16–D18; bản cụm 7: thêm D10, D11) + tải D2 – tất cả đạt.
 
 Còn lại ngoài kế hoạch kỹ thuật: báo cáo cuối kỳ, slide, tập demo, xuất 3 ảnh sơ đồ.
 
@@ -96,6 +97,21 @@ Các điểm dưới đây khác thiết kế ban đầu. **Tài liệu đề t�
 ---
 
 ## Nhật ký
+
+### 14/12/2026 (lần 15) – Làm xong giai đoạn 4 (cụm giả lập 3 máy + Patroni + giám sát)
+- **Cụm giả lập** (`cluster/`): một `compose.cluster.yml` cho cả 3 máy + `may1/2/3.env`; mỗi "máy" là một network namespace (container `cds-mayN`, `network_mode: service:may`) có MỘT IP 172.29.0.1N, mỗi thành phần một cổng – giống máy thật có một IP Tailscale, nên giai đoạn 5 chỉ đổi file env. `cluster/cum.mjs`: up, status, may-chet/may-song, **mat-mang/noi-mang** (`docker network disconnect` = tailscale down), stop, down. Phần "ngoài cụm" (`compose.ngoai.yml`): cổng thanh toán + giám sát. Bản một máy giữ nguyên làm dự phòng; hai bản không chạy cùng lúc (4 CPU).
+- **Hạng mục 8c – Patroni + etcd** (`postgres-patroni/`): PostgreSQL 16 + Patroni 4 (pip), etcd 3.5 × 3; ttl 30, loop_wait 10, `synchronous_mode`, pg_rewind, `wal_sender_timeout 10s`; schema + seed chạy qua post_bootstrap. Ứng dụng (`infra/db.js`, bản sao trong worker) hỏi Patroni `/cluster`, **xác nhận bằng `/primary`** trên chính nút đó, đổi pool khi bản chính đổi; đọc danh mục/báo cáo từ bản phụ tại chỗ (`readPool`).
+- **Lỗi chỉ lộ ra khi cắt mạng thật (D10, D11) – đã sửa:**
+  1. Worker trên máy vừa nối mạng lại đọc đơn từ **bản chính cũ đã hạ cấp** (Patroni tại chỗ còn báo "leader là tôi"), thấy "không tồn tại", ACK bỏ job → đơn kẹt PENDING. Sửa: xác nhận `/primary`; worker kiểm tra đơn bằng `SELECT … FOR UPDATE` (bị từ chối trên bản chỉ đọc); không thấy đơn = lỗi tạm thời, không bỏ job.
+  2. Câu lệnh SQL treo vô hạn trên kết nối tới máy bị cắt mạng (không có gói RST) → `query_timeout 10s`, TCP keepalive.
+  3. Bản phụ **đồng bộ** bị cắt mạng → mọi lệnh ghi trên bản chính treo tới `wal_sender_timeout` (60 s mặc định) → hạ 10 s (`patronictl edit-config` cho cụm đang chạy).
+  4. Nginx coi 503 ("cụm đang chuyển đổi") là server hỏng → loại cả 3 server → 502 hàng loạt; read timeout 15 s cũng bị tính là hỏng. Sửa: `proxy_next_upstream error timeout` (bỏ http_502/503), `proxy_read_timeout 30s`, ứng dụng chờ bản chính tối đa 8 s rồi trả 503.
+  5. RabbitMQ: khi bị cắt mạng, Erlang mất ~`net_ticktime` (60 s) mới biết nút chết → hạ 20 s (leader queue chuyển sau 63 s → ~33 s).
+  6. Redis: tiến trình Redis chết nhưng máy còn sống → kết nối bị từ chối ngay, 4 lần thử hết trong 0,5 s → lỗi trước khi có master mới; master mới chưa có replica đồng bộ → `NOREPLICAS` tới ~9 s. Sửa: thử lại tối đa 20 lần (≤ 1 s/lần), gửi lại lệnh khi `READONLY`/`NOREPLICAS`.
+  7. Worker đếm cả lỗi "hạ tầng đang chuyển đổi" vào số lần thử → đơn vào DLQ và FAILED oan → nay chờ và trả lại hàng đợi, không tính lần thử.
+- **Hạng mục 7 – giám sát:** prom-client `/metrics` ở Booking (cổng 3000), Worker (9101), Listener (9102); redis_exporter, plugin Prometheus của RabbitMQ (15692, per-object), `/metrics` của Patroni và etcd. Prometheus thu 22 nguồn mỗi 5 giây; Grafana (http://localhost:3300) dashboard sinh bởi `monitoring/gen-dashboard.py`: **dòng thời gian vai trò chính** (Redis master, PostgreSQL, etcd leader, listener leader), request/giây theo máy, mã trả về, độ trễ giữ ghế p50/p95/p99, kết quả giữ ghế, đơn/giây, hàng đợi, Raft term, timeline PostgreSQL, độ trễ nhân bản. **Correlation ID**: Nginx `$request_id` → `X-Request-Id` → log Booking, cột `bookings.request_id` (migration 003), job outbox, `correlationId` tin RabbitMQ → log Worker; `node scripts/trace.mjs <id>` gom log mọi container. **Tracing**: OpenTelemetry auto-instrumentation (http, express, pg, ioredis, amqplib, undici) → Jaeger 2.1 (http://localhost:16686); một lượt mua vé = 1 trace ~44 span qua `booking-may2` → RabbitMQ → `worker-may1` (thấy rõ cổng thanh toán chiếm 811 ms). Lệnh chạy ngầm (nhịp tim, relay, hỏi Patroni) không tạo trace rác (`requireParentSpan`).
+- **Kết quả (bản cụm):** 16/16 unit, 21/21 tích hợp, 7/7 kịch bản. D7: master mới sau 4–6 s, 0 request lỗi. D10 (cắt mạng máy giữ Redis master [+ bản chính PG]): phía đa số bầu lại sau ≤ 36 s, phía bị cô lập Redis `NOREPLICAS` / RabbitMQ tự dừng / PostgreSQL chỉ đọc (không split brain), 1 lỗi / ~1.100 request, 0 trùng, 0 đơn kẹt. D11: Patroni bầu bản chính mới sau 32,8–37,8 s (timeline +1), không ghi được ~25–35 s (1–14 lỗi, 503 rõ ràng), **5/5 vé đã PAID trước sự cố còn nguyên**, bản cũ tự về làm bản phụ sau ~4 s. Tải D2 trên cụm (~35 container / 4 CPU): 0 trùng, ~440–470 request/giây khi bật tracing, ~490–610 khi tắt (`OTEL_SDK_DISABLED=true`) → tracing tốn ~10–25 %; bản một máy ~770–840.
+- Bản một máy vẫn đạt 16 unit + 21 tích hợp + 5 kịch bản sau mọi thay đổi (tracing tự tắt khi không có Jaeger).
 
 ### 14/12/2026 (lần 14) – Làm xong giai đoạn 3 (Redis Sentinel + cụm RabbitMQ)
 - **Redis: 3 nút (1 master + 2 replica) + 3 Sentinel** thay cho 1 Redis. Khác kế hoạch (2 nút): với `min-replicas-to-write 1` mà chỉ 2 nút thì chết replica là master từ chối ghi → nút nào chết cũng dừng hệ thống; 3 nút chịu được 1 nút bất kỳ (và khớp 3 máy ở giai đoạn 5). Mỗi nút bật AOF + volume riêng (master khởi động lại nhanh hơn thời gian Sentinel phát hiện mà không có dữ liệu thì replica đồng bộ theo → mất sạch). Vai trò master/replica nhớ trong `/data/redis.conf` (Sentinel CONFIG REWRITE), file sentinel cũng trong volume. Script `redis/start-redis.sh`, `start-sentinel.sh`; `.gitattributes` giữ LF cho `*.sh`, `*.conf`.

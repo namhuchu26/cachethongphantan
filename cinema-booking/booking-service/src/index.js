@@ -1,5 +1,8 @@
 // Booking Server – chạy nhiều bản giống hệt nhau (booking-1, booking-2, booking-3) sau Nginx.
+require('./tracing');                    // giai đoạn 4: OpenTelemetry – phải nạp TRƯỚC mọi thư viện khác
 const http = require('http');
+const crypto = require('crypto');
+const { trace } = require('@opentelemetry/api');
 const net = require('net');
 const express = require('express');
 const config = require('./config');
@@ -12,6 +15,7 @@ const { bootstrapUsers } = require('./services/authService');
 const { startCatalogListener } = require('./services/catalogService');
 const { startOutboxLoops } = require('./services/outbox');
 const routes = require('./routes');
+const metrics = require('./metrics');
 
 let shuttingDown = false;
 
@@ -31,6 +35,24 @@ async function main() {
   const app = express();
   app.set('trust proxy', true);
   app.use(express.json({ limit: '200kb' }));
+
+  // Giai đoạn 4 – CORRELATION ID: Nginx sinh X-Request-Id cho mỗi request; Booking ghi nó vào log,
+  // vào đơn (bookings.request_id), vào job outbox và header tin RabbitMQ; Worker ghi lại cùng ID.
+  // Tìm một ID trong log của mọi máy là thấy cả hành trình:  node scripts/trace.mjs <id>
+  app.use((req, res, next) => {
+    req.id = req.get('x-request-id') || crypto.randomUUID();
+    res.set('X-Request-Id', req.id);
+    const span = trace.getActiveSpan();
+    if (span) {
+      span.setAttribute('cinema.request_id', req.id);
+      res.set('X-Trace-Id', span.spanContext().traceId);   // mở thẳng trace trên Jaeger
+    }
+    next();
+  });
+  app.use(metrics.httpMetrics);
+  app.get('/metrics', async (_req, res) => {
+    res.type(metrics.register.contentType).send(await metrics.register.metrics());
+  });
 
   // Ghi tên server vào mọi response + đếm số request mỗi server (hiện trên dashboard)
   app.use((req, res, next) => {

@@ -21,6 +21,7 @@ const { getSettings } = require('./settings');
 const { getShowtime, seatLabel, seatLock, assertBookable } = require('./catalogService');
 const { holdKey, holdSeatsKey, userHoldKey } = require('./seatLock');
 const realtime = require('../realtime/socket');
+const metrics = require('../metrics');
 
 const MIN_REMAINING_MS = 2000; // lượt giữ sắp hết hạn thì tạo lượt mới thay vì gộp vào
 const MAX_PAY_EXTEND = 600;     // gia hạn khi thanh toán tối đa (đổi ở trang Vận hành trong khoảng 5–600 giây)
@@ -55,6 +56,7 @@ const LUA_ERRORS = {
 
 const conflict = async (st, seatId, text) => {
   await redis.incr('stats:hold_conflict');
+  metrics.holds.inc({ result: 'conflict' });
   throw new HttpError(409, `Ghế ${seatLabel(st.seatById.get(seatId))} ${text}`, { seatId });
 };
 
@@ -146,6 +148,7 @@ async function holdSeats(user, showtimeId, rawSeatIds, existingToken) {
   if (r.added.length) {
     await waitReplica(100);                     // giai đoạn 3: chờ ≥ 1 replica nhận khóa (≤ 100 ms)
     await redis.incr('stats:hold_ok');
+    metrics.holds.inc({ result: 'ok' });
     realtime.toShowtime(showtimeId, 'seats_held', { seatIds: r.added, userId: user.id });
   }
   const allIds = (await redis.smembers(holdSeatsKey(r.holdToken))).map(Number).sort((a, b) => a - b);

@@ -20,7 +20,10 @@
 // không còn khóa thì xóa khỏi tập và phát lại "ghế trống". Kiểm tra + xóa nằm trong một script
 // Lua, nên ghế vừa được giữ lại đúng lúc đó không bị xóa nhầm khỏi tập.
 // Trình duyệt cũng tải lại sơ đồ ghế khi WebSocket nối lại.
+require('./tracing');                    // giai đoạn 4: OpenTelemetry
 const Redis = require('ioredis');
+const http = require('http');
+const promClient = require('prom-client');
 const { Emitter } = require('@socket.io/redis-emitter');
 
 const NAME = process.env.LISTENER_NAME || 'expiry-listener';
@@ -80,6 +83,17 @@ pub.defineCommand('leaseRelease', {
 let isLeader = false;
 const startedAt = Date.now();
 
+// Số liệu cho Prometheus (giai đoạn 4) – GET :9102/metrics
+const metrics = new promClient.Registry();
+metrics.setDefaultLabels({ server: NAME });
+promClient.collectDefaultMetrics({ register: metrics });
+new promClient.Gauge({ name: 'cinema_listener_leader', help: '1 nếu bản này đang là leader', registers: [metrics], collect() { this.set(isLeader ? 1 : 0); } });
+const released = new promClient.Counter({ name: 'cinema_listener_seats_released_total', help: 'Ghế đã báo trống', labelNames: ['reason'], registers: [metrics] });
+http.createServer(async (req, res) => {
+  if (req.url !== '/metrics') { res.writeHead(404).end(); return; }
+  res.writeHead(200, { 'Content-Type': metrics.contentType }).end(await metrics.metrics());
+}).listen(Number(process.env.METRICS_PORT || 9102));
+
 const CHANNEL = '__keyevent@0__:expired';
 const pending = new Map();          // gom các ghế hết hạn cùng lúc thành một sự kiện
 
@@ -89,6 +103,7 @@ function emitReleased(byShowtime, reason) {
       showtimeId, seatIds: [...seatIds], by: NAME, reason,
     });
     log(`[${reason}] suất ${showtimeId}: ghế ${[...seatIds].join(',')}`);
+    released.inc({ reason }, seatIds.size);
   }
 }
 

@@ -8,6 +8,7 @@ const { HttpError } = require('../errors');
 const { getShowtime, seatLabel, seatPrice, seatLock, assertBookable } = require('./catalogService');
 const { getHold } = require('./holdService');
 const { qrText, qrSvg } = require('./ticketService');
+const metrics = require('../metrics');
 
 function toDto(b, tickets = []) {
   return {
@@ -24,7 +25,7 @@ async function findByIdempotencyKey(key) {
   return rows[0] || null;
 }
 
-async function createBooking(user, holdToken, idempotencyKey) {
+async function createBooking(user, holdToken, idempotencyKey, requestId = null) {
   if (!idempotencyKey || String(idempotencyKey).length > 100) throw new HttpError(400, 'Thiếu header Idempotency-Key');
   if (!holdToken) throw new HttpError(400, 'Thiếu holdToken');
 
@@ -57,15 +58,16 @@ async function createBooking(user, holdToken, idempotencyKey) {
   // Hạng mục 1: đơn + job outbox trong CÙNG một transaction → có đơn là chắc chắn có job
   const created = await tx(async (c) => {
     const ins = await c.query(
-      `INSERT INTO bookings (user_id, showtime_id, seat_ids, fence_tokens, hold_token, total, idempotency_key, served_by)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+      `INSERT INTO bookings (user_id, showtime_id, seat_ids, fence_tokens, hold_token, total, idempotency_key, served_by, request_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
        ON CONFLICT (idempotency_key) DO NOTHING RETURNING *`,
-      [user.id, hold.showtimeId, seatIds, frozen.fences, holdToken, total, idempotencyKey, config.serverName]);
+      [user.id, hold.showtimeId, seatIds, frozen.fences, holdToken, total, idempotencyKey, config.serverName, requestId]);
     if (ins.rowCount === 0) return null;
     const booking = ins.rows[0];
     const job = {
       bookingId: booking.id, userId: user.id, showtimeId: hold.showtimeId, seatIds, holdToken,
       fenceTokens: frozen.fences,                       // hạng mục 3: Worker dùng để ghi vé có kiểm tra
+      requestId,                                        // giai đoạn 4: correlation ID đi theo đơn
     };
     return { booking, entry: await outbox.enqueue(c, 'payments', booking.id, job) };
   });
@@ -81,6 +83,8 @@ async function createBooking(user, holdToken, idempotencyKey) {
     process.exit(1);
   }
 
+  metrics.bookingsCreated.inc();
+  console.log(`[${config.serverName}] rid=${requestId} đơn ${created.booking.id} PENDING ghế ${seatIds.join(',')} → outbox`);
   // Đường nhanh: gửi ngay. Lỗi cũng không sao – relay của bất kỳ bản nào sẽ gửi lại.
   await outbox.publishNow(created.entry);
   return { booking: toDto(created.booking), duplicate: false };

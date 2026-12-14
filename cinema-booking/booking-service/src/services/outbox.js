@@ -20,6 +20,7 @@ const { publish } = require('../infra/mq');
 const config = require('../config');
 const { seatKey, holdKey, holdSeatsKey, userHoldKey, PAYING_PREFIX } = require('./seatLock');
 const realtime = require('../realtime/socket');
+const metrics = require('../metrics');
 
 const log = (...a) => console.log(`[${config.serverName}]`, ...a);
 
@@ -67,6 +68,7 @@ async function relayOnce() {
         `UPDATE outbox SET published_at = now(), published_by = $2, attempts = attempts + 1 WHERE id = ANY($1)`,
         [sent, `${config.serverName} (relay)`]);
       await redis.incrby('stats:outbox_relayed', sent.length).catch(() => {});
+      metrics.outboxRelayed.inc(sent.length);
       log(`[relay] đã gửi thay ${sent.length} job bị bỏ quên: ${rows.slice(0, sent.length).map((r) => `${r.queue}/${r.message_id.slice(0, 8)}`).join(', ')}`);
     }
     return sent.length;

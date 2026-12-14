@@ -81,6 +81,7 @@ CREATE TABLE bookings (
     code            TEXT,                             -- mã đặt vé khi PAID
     error           TEXT,
     served_by       TEXT,                             -- bản Booking đã nhận đơn (để demo)
+    request_id      TEXT,                             -- giai đoạn 4: correlation ID (X-Request-Id của Nginx)
     idempotency_key TEXT NOT NULL UNIQUE,             -- chống xử lý 1 đơn 2 lần
     payment_ref     TEXT,                             -- mã giao dịch ở cổng thanh toán
     paid_at         TIMESTAMPTZ,

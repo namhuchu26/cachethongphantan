@@ -13,13 +13,13 @@
     <a class="btn secondary" href="/admin.html">Về trang quản trị</a>
   </div>
 
-  <div class="panel-title"><h3>Booking Server</h3><span class="faint small">Thử <code>docker stop booking-2</code> → thẻ chuyển đỏ sau tối đa 6 giây · bật lại: <code>docker start booking-2</code></span></div>
+  <div class="panel-title"><h3>Booking Server</h3><span class="faint small">Thử tắt một bản (bản một máy: <code>docker stop booking-2</code> · bản cụm: <code>docker stop cds-may2-booking</code>) → thẻ chuyển đỏ sau tối đa 6 giây</span></div>
   <div class="cards" id="servers"></div>
 
   <div class="panel-title"><h3>Payment Worker &amp; Expiry Listener</h3><span class="faint small">Mỗi loại 2 bản · listener bầu leader bằng lease trên Redis (★ = leader) · thử <code>docker kill</code> leader → bản kia lên thay sau ≤ 10 giây</span></div>
   <div class="cards" id="nodes"></div>
 
-  <div class="panel-title"><h3>Hạ tầng dữ liệu</h3><span class="faint small">Redis: 1 master + 2 replica, 3 Sentinel bầu master mới khi master chết (thử <code>docker stop cds-redis-1</code>) · RabbitMQ: cụm 3 nút, quorum queue (Raft) – thử <code>docker stop cds-rabbitmq-1</code></span></div>
+  <div class="panel-title"><h3>Hạ tầng dữ liệu</h3><span class="faint small">Redis: 1 master + 2 replica, 3 Sentinel bầu master mới · RabbitMQ: 3 nút, quorum queue (Raft) · PostgreSQL (bản cụm): Patroni + etcd · kịch bản: <code>node scenarios/run-all.mjs</code> · biểu đồ theo thời gian: Grafana <code>http://localhost:3300</code></span></div>
   <div class="cards" id="infra"></div>
 
   <section class="panel" id="clusterPanel" hidden>

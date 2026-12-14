@@ -11,7 +11,8 @@
 # mỗi thành phần một cổng – giống hệt một máy Windows thật có một IP Tailscale. Lên 3 máy thật
 # (giai đoạn 5) chỉ đổi file mayN.env: địa chỉ = IP Tailscale, và publish các cổng ra Windows.
 #   Cổng mỗi máy: 8080 Nginx · 3000 Booking · 6379 Redis · 26379 Sentinel · 5672/4369/25672/15672 RabbitMQ
-#                 5432 PostgreSQL · 8008 Patroni · 2379/2380 etcd · 9101 metrics Worker
+#                 5432 PostgreSQL · 8008 Patroni · 2379/2380 etcd · 9101/9102 metrics Worker/Listener
+#                 15692 metrics RabbitMQ (Booking: /metrics trên cổng 3000)
 #   "Cắt mạng" một máy (giống tailscale down): node cluster/cum.mjs mat-mang 2
 
 x-app: &app
@@ -22,6 +23,9 @@ x-app: &app
 x-redis-env: &redis-env
   REDIS_SENTINELS: ${M1}:26379,${M2}:26379,${M3}:26379
   REDIS_PASSWORD: ${REDIS_PASSWORD:?Thiếu ../.env}
+  # Hạng mục 7: gửi trace về Jaeger (ngoài cụm)
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://${JAEGER_IP}:4318
+  OTEL_SDK_DISABLED: ${OTEL_SDK_DISABLED:-false}     # true = tắt tracing (đo chi phí của tracing)
 
 services:
   # "Máy": giữ địa chỉ, tên máy, bảng tên các máy khác (extra_hosts – RabbitMQ cần), các cổng ra ngoài.
@@ -141,6 +145,7 @@ services:
     stop_grace_period: 15s
     environment:
       <<: *redis-env
+      OTEL_SERVICE_NAME: booking
       PORT: "3000"
       SERVER_NAME: booking-may${NODE}
       SELF_IP: ${SELF_IP}
@@ -177,6 +182,7 @@ services:
     container_name: cds-may${NODE}-worker
     environment:
       <<: *redis-env
+      OTEL_SERVICE_NAME: payment-worker
       WORKER_NAME: worker-may${NODE}
       SELF_IP: ${SELF_IP}
       PATRONI_URLS: http://${M1}:8008,http://${M2}:8008,http://${M3}:8008
@@ -195,6 +201,7 @@ services:
     container_name: cds-may${NODE}-listener
     environment:
       <<: *redis-env
+      OTEL_SERVICE_NAME: expiry-listener
       LISTENER_NAME: listener-may${NODE}
 
   nginx:

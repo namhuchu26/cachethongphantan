@@ -1,7 +1,9 @@
 # Phần NGOÀI CỤM (giai đoạn 4): những thứ không thuộc 3 máy của rạp.
 #   - mạng cds-cluster: giả lập "mạng Tailscale" nối 3 máy (172.29.0.0/16)
 #   - payment-gateway: cổng thanh toán giả lập – vai ngân hàng bên ngoài, không chết theo máy nào
-# (Giám sát Prometheus + Grafana được thêm ở hạng mục 7.)
+#   - giám sát (hạng mục 7): Prometheus http://localhost:9090 · Grafana http://localhost:3300
+#     · Jaeger (trace) http://localhost:16686 · redis_exporter
+#   Giám sát đặt ngoài 3 máy để vẫn quan sát được khi một máy của rạp chết.
 #
 #   docker compose -p cds-ngoai --env-file ../.env -f compose.ngoai.yml up -d
 name: cds-ngoai
@@ -22,6 +24,56 @@ services:
       interval: 5s
       retries: 10
 
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: cds-ngoai-prometheus
+    restart: unless-stopped
+    command: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.retention.time=7d"]
+    volumes:
+      - ../monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - promdata:/prometheus
+    ports: ["9090:9090"]
+    networks:
+      cds-cluster: { ipv4_address: 172.29.0.21 }
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    container_name: cds-ngoai-grafana
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_AUTH_ANONYMOUS_ENABLED: "true"          # xem dashboard không cần đăng nhập (chỉ xem)
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/cinemads.json
+    volumes:
+      - ../monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ../monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafanadata:/var/lib/grafana
+    ports: ["3300:3000"]
+    networks:
+      cds-cluster: { ipv4_address: 172.29.0.22 }
+
+  redis-exporter:
+    image: oliver006/redis_exporter:v1.66.0
+    container_name: cds-ngoai-redis-exporter
+    restart: unless-stopped
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Thiếu ../.env}
+    networks:
+      cds-cluster: { ipv4_address: 172.29.0.23 }
+
+  # Tracing: Booking/Worker/Listener gửi trace qua OTLP HTTP (cổng 4318); giao diện ở cổng 16686
+  jaeger:
+    image: jaegertracing/jaeger:2.1.0
+    container_name: cds-ngoai-jaeger
+    restart: unless-stopped
+    environment:
+      JAEGER_LISTEN_HOST: 0.0.0.0
+    ports: ["16686:16686"]
+    networks:
+      cds-cluster: { ipv4_address: 172.29.0.24 }
+
 networks:
   cds-cluster:
     name: cds-cluster
@@ -32,3 +84,5 @@ networks:
 
 volumes:
   gwdata:
+  promdata:
+  grafanadata:
