@@ -6,7 +6,17 @@
 # Hạng mục 2: mọi mật khẩu / secret đọc từ file .env. Thiếu .env thì compose dừng ngay và báo lỗi
 # thay vì lặng lẽ chạy với mật khẩu mặc định.
 x-db-url: &db-url "postgres://${POSTGRES_USER:?Thiếu file .env - hãy chạy cp .env.example .env}:${POSTGRES_PASSWORD:?Thiếu .env}@postgres:5432/${POSTGRES_DB:-cinema}"
-x-amqp-url: &amqp-url "amqp://${RABBITMQ_USER:?Thiếu .env}:${RABBITMQ_PASSWORD:?Thiếu .env}@rabbitmq:5672"
+# Giai đoạn 3: client nhận DANH SÁCH địa chỉ, tự thử lần lượt và nối lại khi một nút chết.
+# Dùng IP tĩnh, không dùng tên: tên của container đã dừng thì tra DNS mất vài giây, làm client đứng
+# chờ đúng lúc cần chuyển sang nút khác. Giai đoạn 5 (3 máy thật) chỉ cần đổi thành IP Tailscale.
+x-amqp-urls: &amqp-urls "amqp://${RABBITMQ_USER:?Thiếu .env}:${RABBITMQ_PASSWORD:?Thiếu .env}@172.28.10.31:5672,amqp://${RABBITMQ_USER}:${RABBITMQ_PASSWORD}@172.28.10.32:5672,amqp://${RABBITMQ_USER}:${RABBITMQ_PASSWORD}@172.28.10.33:5672"
+# Redis + Sentinel dùng IP TĨNH (mạng 172.28.10.0/24 ở cuối file). Sentinel tra tên miền một cách
+# đồng bộ: container đã dừng thì DNS của Docker không trả lời, sentinel đứng hình ~4 giây mỗi lần tra,
+# không trả lời được các sentinel khác → không bao giờ đạt đa số để failover. Dùng IP thì không còn
+# tra tên – và giai đoạn 5 (3 máy thật) cũng dùng IP Tailscale y như vậy.
+x-sentinels: &sentinels "172.28.10.21:26379,172.28.10.22:26379,172.28.10.23:26379"
+x-infra-names: &infra-names "172.28.10.11=redis-1,172.28.10.12=redis-2,172.28.10.13=redis-3,172.28.10.21=sentinel-1,172.28.10.22=sentinel-2,172.28.10.23=sentinel-3,172.28.10.31=rabbitmq-1,172.28.10.32=rabbitmq-2,172.28.10.33=rabbitmq-3"
+x-redis-password: &redis-password "${REDIS_PASSWORD:?Thiếu .env}"
 
 x-booking: &booking
   build: ./booking-service
@@ -14,9 +24,13 @@ x-booking: &booking
   stop_grace_period: 15s          # S4: đủ thời gian để tắt êm (chờ request đang chạy xong)
   environment: &booking-env
     PORT: "3000"
-    REDIS_URL: redis://redis:6379
+    REDIS_SENTINELS: *sentinels
+    REDIS_PASSWORD: *redis-password
     DATABASE_URL: *db-url
-    AMQP_URL: *amqp-url
+    AMQP_URLS: *amqp-urls
+    INFRA_NAMES: *infra-names                # IP → tên dễ đọc trên trang Vận hành
+    RABBITMQ_MGMT_USER: ${RABBITMQ_USER}
+    RABBITMQ_MGMT_PASSWORD: ${RABBITMQ_PASSWORD}
     GATEWAY_URL: http://payment-gateway:4000
     JWT_SECRET: ${JWT_SECRET:?Thiếu .env}
     QR_SECRET: ${QR_SECRET:?Thiếu .env}
@@ -24,7 +38,7 @@ x-booking: &booking
     ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Thiếu .env}
     SEED_DEMO_USERS: ${SEED_DEMO_USERS:-1}
     HOLD_TTL_SECONDS: "300"
-    ALLOW_CHAOS: ${ALLOW_CHAOS:-0}                       # 1 = cho phép nút "làm sập bản Booking" (demo D15b)
+    ALLOW_CHAOS: ${ALLOW_CHAOS:-0}                       # 1 = cho phép nút "làm sập bản Booking" (demo D19)
     RATE_LIMIT_HOLDS_PER_SEC: ${RATE_LIMIT_HOLDS_PER_SEC:-10}
     RATE_LIMIT_BOOKINGS_PER_SEC: ${RATE_LIMIT_BOOKINGS_PER_SEC:-5}
   healthcheck:                    # S5: /health kiểm tra cả Redis, PostgreSQL, RabbitMQ
@@ -33,10 +47,53 @@ x-booking: &booking
     timeout: 3s
     retries: 3
     start_period: 20s
-  depends_on:
+  depends_on: &app-deps
     postgres: { condition: service_healthy }
-    redis: { condition: service_healthy }
-    rabbitmq: { condition: service_healthy }
+    sentinel-1: { condition: service_healthy }
+    sentinel-2: { condition: service_healthy }
+    sentinel-3: { condition: service_healthy }
+    # Cả 3 nút RabbitMQ phải lên trước khi khai báo hàng đợi: quorum queue lấy các nút đang có
+    # trong cụm làm bản sao.
+    rabbitmq-1: { condition: service_healthy }
+    rabbitmq-2: { condition: service_healthy }
+    rabbitmq-3: { condition: service_healthy }
+
+# ---------- Redis: 1 master + 2 replica, 3 Sentinel (giai đoạn 3, hạng mục 5) ----------
+x-redis: &redis
+  image: redis:7-alpine
+  restart: unless-stopped
+  command: ["sh", "/scripts/start-redis.sh"]
+  healthcheck:
+    test: ["CMD", "redis-cli", "ping"]
+    interval: 3s
+    retries: 20
+
+x-sentinel: &sentinel
+  image: redis:7-alpine
+  restart: unless-stopped
+  command: ["sh", "/scripts/start-sentinel.sh"]
+  healthcheck:
+    test: ["CMD", "redis-cli", "-p", "26379", "ping"]
+    interval: 3s
+    retries: 20
+  depends_on:
+    redis-1: { condition: service_started }
+
+# ---------- RabbitMQ: cụm 3 nút, quorum queue (giai đoạn 3, hạng mục 6) ----------
+x-rabbit: &rabbit
+  image: rabbitmq:3-management-alpine
+  restart: unless-stopped
+  environment: &rabbit-env
+    RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:?Thiếu .env}
+    RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?Thiếu .env}
+    RABBITMQ_ERLANG_COOKIE: ${RABBITMQ_ERLANG_COOKIE:?Thiếu .env}   # 3 nút phải cùng cookie mới ghép cụm được
+    # Tắt "chờ bận" (busy-wait) của bộ lập lịch Erlang: mặc định nó quay vòng chiếm CPU ngay cả khi rảnh
+    # (đo được 30–85% CPU mỗi nút lúc không có tải), cướp CPU của Redis/Booking khi chạy chung một máy.
+    RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS: "+sbwt none +sbwtdcpu none +sbwtdio none"
+  healthcheck:
+    test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+    interval: 5s
+    retries: 30
 
 services:
   postgres:
@@ -56,30 +113,84 @@ services:
       interval: 3s
       retries: 20
 
-  redis:
-    image: redis:7-alpine
-    container_name: cds-redis
-    # Ex = bật thông báo khi key hết hạn (Expiry Listener cần)
-    command: ["redis-server", "--notify-keyspace-events", "Ex"]
-    ports: ["6380:6379"]
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 3s
-      retries: 20
+  redis-1:
+    <<: *redis
+    container_name: cds-redis-1
+    hostname: redis-1
+    environment: &redis-env
+      REDIS_PASSWORD: *redis-password
+      REDISCLI_AUTH: *redis-password       # để redis-cli trong container (healthcheck, demo) tự đăng nhập
+      ANNOUNCE_HOST: 172.28.10.11
+      INITIAL_MASTER: ""                    # master ban đầu
+    volumes: ["./redis:/scripts:ro", "redis1:/data"]
+    networks: { default: { ipv4_address: 172.28.10.11 } }
 
-  rabbitmq:
-    image: rabbitmq:3-management-alpine
-    container_name: cds-rabbitmq
-    environment:
-      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:?Thiếu .env}
-      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?Thiếu .env}
-    ports: ["15673:15672"]   # trang quản trị RabbitMQ: http://localhost:15673 (tài khoản trong .env)
-    volumes:
-      - mqdata:/var/lib/rabbitmq
-    healthcheck:
-      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
-      interval: 5s
-      retries: 30
+  redis-2:
+    <<: *redis
+    container_name: cds-redis-2
+    hostname: redis-2
+    environment: { <<: *redis-env, ANNOUNCE_HOST: 172.28.10.12, INITIAL_MASTER: 172.28.10.11 }
+    volumes: ["./redis:/scripts:ro", "redis2:/data"]
+    networks: { default: { ipv4_address: 172.28.10.12 } }
+
+  redis-3:
+    <<: *redis
+    container_name: cds-redis-3
+    hostname: redis-3
+    environment: { <<: *redis-env, ANNOUNCE_HOST: 172.28.10.13, INITIAL_MASTER: 172.28.10.11 }
+    volumes: ["./redis:/scripts:ro", "redis3:/data"]
+    networks: { default: { ipv4_address: 172.28.10.13 } }
+
+  sentinel-1:
+    <<: *sentinel
+    container_name: cds-sentinel-1
+    hostname: sentinel-1
+    environment: &sentinel-env
+      REDIS_PASSWORD: *redis-password
+      ANNOUNCE_HOST: 172.28.10.21
+      INITIAL_MASTER: 172.28.10.11
+    volumes: ["./redis:/scripts:ro", "sentinel1:/data"]
+    networks: { default: { ipv4_address: 172.28.10.21 } }
+
+  sentinel-2:
+    <<: *sentinel
+    container_name: cds-sentinel-2
+    hostname: sentinel-2
+    environment: { <<: *sentinel-env, ANNOUNCE_HOST: 172.28.10.22 }
+    volumes: ["./redis:/scripts:ro", "sentinel2:/data"]
+    networks: { default: { ipv4_address: 172.28.10.22 } }
+
+  sentinel-3:
+    <<: *sentinel
+    container_name: cds-sentinel-3
+    hostname: sentinel-3
+    environment: { <<: *sentinel-env, ANNOUNCE_HOST: 172.28.10.23 }
+    volumes: ["./redis:/scripts:ro", "sentinel3:/data"]
+    networks: { default: { ipv4_address: 172.28.10.23 } }
+
+  rabbitmq-1:
+    <<: *rabbit
+    container_name: cds-rabbitmq-1
+    hostname: rabbitmq-1                    # tên nút = rabbit@rabbitmq-1, phải khớp rabbitmq/cluster.conf
+    ports: ["15673:15672"]                  # trang quản trị: http://localhost:15673 (tài khoản trong .env)
+    volumes: ["./rabbitmq/cluster.conf:/etc/rabbitmq/conf.d/20-cluster.conf:ro", "mq1:/var/lib/rabbitmq"]
+    networks: { default: { ipv4_address: 172.28.10.31 } }
+
+  rabbitmq-2:
+    <<: *rabbit
+    container_name: cds-rabbitmq-2
+    hostname: rabbitmq-2
+    ports: ["15674:15672"]
+    volumes: ["./rabbitmq/cluster.conf:/etc/rabbitmq/conf.d/20-cluster.conf:ro", "mq2:/var/lib/rabbitmq"]
+    networks: { default: { ipv4_address: 172.28.10.32 } }
+
+  rabbitmq-3:
+    <<: *rabbit
+    container_name: cds-rabbitmq-3
+    hostname: rabbitmq-3
+    ports: ["15675:15672"]
+    volumes: ["./rabbitmq/cluster.conf:/etc/rabbitmq/conf.d/20-cluster.conf:ro", "mq3:/var/lib/rabbitmq"]
+    networks: { default: { ipv4_address: 172.28.10.33 } }
 
   booking-1:
     <<: *booking
@@ -118,15 +229,14 @@ services:
     restart: unless-stopped
     environment: &worker-env
       WORKER_NAME: payment-worker-1
-      REDIS_URL: redis://redis:6379
+      REDIS_SENTINELS: *sentinels
+      REDIS_PASSWORD: *redis-password
       DATABASE_URL: *db-url
-      AMQP_URL: *amqp-url
+      AMQP_URLS: *amqp-urls
       GATEWAY_URL: http://payment-gateway:4000
       GATEWAY_TIMEOUT_MS: "5000"
     depends_on:
-      postgres: { condition: service_healthy }
-      redis: { condition: service_healthy }
-      rabbitmq: { condition: service_healthy }
+      <<: *app-deps
       payment-gateway: { condition: service_healthy }
 
   payment-worker-2:
@@ -141,16 +251,20 @@ services:
     restart: unless-stopped
     environment:
       LISTENER_NAME: expiry-listener-1
-      REDIS_URL: redis://redis:6379
+      REDIS_SENTINELS: *sentinels
+      REDIS_PASSWORD: *redis-password
     depends_on:
-      redis: { condition: service_healthy }
+      sentinel-1: { condition: service_healthy }
+      sentinel-2: { condition: service_healthy }
+      sentinel-3: { condition: service_healthy }
 
   expiry-listener-2:
     <<: *listener
     container_name: expiry-listener-2
     environment:
       LISTENER_NAME: expiry-listener-2
-      REDIS_URL: redis://redis:6379
+      REDIS_SENTINELS: *sentinels
+      REDIS_PASSWORD: *redis-password
 
   nginx:
     image: nginx:alpine
@@ -166,5 +280,22 @@ services:
 
 volumes:
   pgdata:
-  mqdata:
   gwdata:
+  redis1:
+  redis2:
+  redis3:
+  sentinel1:
+  sentinel2:
+  sentinel3:
+  mq1:
+  mq2:
+  mq3:
+
+# Mạng riêng của project với dải cố định để Redis / Sentinel có IP tĩnh (xem x-sentinels ở đầu file).
+# Dải 172.28.10.0/24 không trùng mạng của các project Docker khác trên máy này (172.17–172.23).
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.28.10.0/24
+          ip_range: 172.28.10.128/25     # container khác nhận IP động từ .128 trở lên, không đụng IP tĩnh

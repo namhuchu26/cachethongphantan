@@ -1,0 +1,4 @@
+# Script và file cấu hình chạy TRONG container Linux phải giữ xuống dòng kiểu LF,
+# kể cả khi clone trên Windows (core.autocrlf=true sẽ đổi thành CRLF và làm hỏng sh).
+*.sh    text eol=lf
+*.conf  text eol=lf

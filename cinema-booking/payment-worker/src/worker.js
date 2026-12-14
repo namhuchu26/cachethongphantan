@@ -39,7 +39,21 @@ const GATEWAY = process.env.GATEWAY_URL || 'http://localhost:4000';
 const GATEWAY_TIMEOUT_MS = Number(process.env.GATEWAY_TIMEOUT_MS || 5000);
 
 const pool = new Pool({ connectionString: process.env.DATABASE_URL, max: 5 });
-const redis = new Redis(process.env.REDIS_URL);
+// Giai đoạn 3: Redis qua Sentinel (tự nối sang master mới sau failover), xem booking-service/src/infra/redisOptions.js
+function redisArgs() {
+  const list = process.env.REDIS_SENTINELS;
+  if (!list) return [process.env.REDIS_URL || 'redis://localhost:6380', { password: process.env.REDIS_PASSWORD }];
+  return [{
+    sentinels: list.split(',').map((h) => { const [host, port] = h.trim().split(':'); return { host, port: Number(port || 26379) }; }),
+    name: process.env.REDIS_MASTER_NAME || 'mymaster',
+    password: process.env.REDIS_PASSWORD,
+    failoverDetector: true,
+    reconnectOnError: (err) => (err.message.startsWith('READONLY') ? 2 : false),
+  }];
+}
+const AMQP_URLS = (process.env.AMQP_URLS || process.env.AMQP_URL || 'amqp://localhost:5672').split(',').map((u) => u.trim()).filter(Boolean);
+const QUORUM = { 'x-queue-type': 'quorum' };
+const redis = new Redis(...redisArgs());
 const emitter = new Emitter(redis);   // phát sự kiện Socket.IO tới mọi Booking Server qua Redis
 pool.on('error', (e) => log('[db]', e.message));
 redis.on('error', (e) => log('[redis]', e.message));
@@ -329,16 +343,22 @@ async function markRefundFailed(job, reason) {
 }
 
 // ---------------- Kết nối + vòng consume dùng chung ----------------
-async function connectWithRetry() {
-  for (let i = 1; ; i++) {
-    try {
-      return await amqp.connect(process.env.AMQP_URL);
-    } catch (err) {
-      log(`[mq] chưa kết nối được (lần ${i}): ${err.message}`);
-      await sleep(2000);
-    }
+// ---------------- Kết nối + vòng consume dùng chung ----------------
+// Giai đoạn 3: cụm RabbitMQ 3 nút. Thử lần lượt từng nút (bắt đầu ở nút khác nhau cho mỗi worker).
+const mqHost = (url) => url.replace(/^amqps?:\/\/[^@]*@/, '').replace(/\/.*$/, '');
+async function connectAny() {
+  const start = [...NAME].reduce((a, c) => a + c.charCodeAt(0), 0) % AMQP_URLS.length;
+  let lastErr;
+  for (let i = 0; i < AMQP_URLS.length; i++) {
+    const url = AMQP_URLS[(start + i) % AMQP_URLS.length];
+    try { return { conn: await amqp.connect(url, { timeout: 3000 }), url }; } catch (err) { lastErr = err; }
   }
+  throw lastErr;
 }
+
+// Kênh có thể đã đóng (mất kết nối giữa lúc đang xử lý) → ack/nack ném lỗi. Không sao: tin chưa ACK
+// sẽ được RabbitMQ giao lại, và xử lý lại là idempotent.
+const safe = (fn) => { try { fn(); } catch (err) { log('[mq] không ack được (kênh đã đóng):', err.message); } };
 
 function consume(ch, queue, handle, onBusinessError) {
   return ch.consume(queue, async (msg) => {
@@ -347,27 +367,33 @@ function consume(ch, queue, handle, onBusinessError) {
     try {
       job = JSON.parse(msg.content.toString());
     } catch {
-      ch.nack(msg, false, false); // message hỏng → dead-letter
+      safe(() => ch.nack(msg, false, false)); // message hỏng → dead-letter
       return;
     }
     const retries = Number(msg.properties.headers?.['x-retries'] || 0);
     try {
       await handle(job);
-      ch.ack(msg);                                   // CHỈ ack khi đã ghi xong
+      safe(() => ch.ack(msg));                       // CHỈ ack khi đã ghi xong
     } catch (err) {
       if (err instanceof BusinessError) {            // lỗi nghiệp vụ: không thử lại
         await onBusinessError(job, err.message).catch((e) => log(`[${queue}] xử lý lỗi thất bại:`, e.message));
-        ch.ack(msg);
+        safe(() => ch.ack(msg));
       } else if (retries < MAX_RETRIES) {            // lỗi tạm thời (DB/Redis/cổng chập chờn): thử lại
         log(`[RETRY ${retries + 1}/${MAX_RETRIES}] ${queue} ${job.bookingId}: ${err.message}`);
         await sleep(2000);
-        ch.sendToQueue(queue, msg.content, {
-          persistent: true, contentType: 'application/json', headers: { 'x-retries': retries + 1 },
-        });
-        ch.ack(msg);
+        try {
+          // Gửi bản thử lại và CHỜ quorum queue xác nhận rồi mới ack bản cũ → không mất job
+          ch.sendToQueue(queue, msg.content, {
+            persistent: true, contentType: 'application/json', headers: { 'x-retries': retries + 1 },
+          });
+          await ch.waitForConfirms();
+          ch.ack(msg);
+        } catch (e) {
+          log(`[RETRY] không gửi lại được (${e.message}) – để RabbitMQ giao lại`);
+        }
       } else {                                       // thử mãi không được → dead-letter queue
         log(`[DEAD-LETTER] ${queue} ${job.bookingId}: ${err.message}`);
-        ch.nack(msg, false, false);
+        safe(() => ch.nack(msg, false, false));
       }
     }
   }, { noAck: false });
@@ -380,43 +406,76 @@ function consumeDlq(ch, dlq, onDead) {
     try {
       const job = JSON.parse(msg.content.toString());
       await onDead(job);
-      ch.ack(msg);
+      safe(() => ch.ack(msg));
     } catch (err) {
       log(`[${dlq}] chưa xử lý được, để lại trong DLQ:`, err.message);
       await sleep(5000);
-      ch.nack(msg, false, true);
+      safe(() => ch.nack(msg, false, true));
     }
   }, { noAck: false });
 }
 
-async function main() {
-  const conn = await connectWithRetry();
-  conn.on('close', () => { log('[mq] mất kết nối, thoát để Docker khởi động lại'); process.exit(1); });
-  const ch = await conn.createChannel();
+let current = null;   // { conn, ch }
+let stopping = false;
+
+/** Nối tới một nút, khai báo hàng đợi (quorum), đăng ký consumer. Mất kết nối → tự làm lại. */
+async function startConsuming() {
+  const { conn, url } = await connectAny();
+  conn.on('error', (err) => log('[mq] lỗi kết nối:', err.message));
+  const ch = await conn.createConfirmChannel();
+  ch.on('error', (err) => log('[mq] lỗi kênh:', err.message));
   await ch.assertExchange(DLX, 'direct', { durable: true });
   for (const q of ['payments', 'refunds']) {
-    await ch.assertQueue(`${q}.dlq`, { durable: true });
+    await ch.assertQueue(`${q}.dlq`, { durable: true, arguments: QUORUM });
     await ch.bindQueue(`${q}.dlq`, DLX, `${q}.dlq`);
-    await ch.assertQueue(q, { durable: true, deadLetterExchange: DLX, deadLetterRoutingKey: `${q}.dlq` });
+    await ch.assertQueue(q, { durable: true, deadLetterExchange: DLX, deadLetterRoutingKey: `${q}.dlq`, arguments: QUORUM });
   }
   await ch.prefetch(5); // mỗi lần nhận tối đa 5 job chưa ACK
-
-  log('đang chờ job trên hàng đợi "payments" và "refunds"');
-  // Nhịp tim cho trang Vận hành (hạng mục 4: thấy được 2 worker sống/chết)
-  const startedAt = Date.now();
-  const beat = () => redis.set(`node:${NAME}`, JSON.stringify({ name: NAME, kind: 'worker', startedAt, at: Date.now() }), 'EX', 6).catch(() => {});
-  beat();
-  setInterval(beat, 2000);
   await consume(ch, 'payments', processPayment, markFailed);
   await consume(ch, 'refunds', processRefund, markRefundFailed);
   await consumeDlq(ch, 'payments.dlq', (job) => markFailed(job, 'Lỗi hệ thống khi thanh toán, đã thử nhiều lần'));
   await consumeDlq(ch, 'refunds.dlq', (job) => markRefundFailed(job, 'Lỗi hệ thống khi hoàn tiền, đã thử nhiều lần'));
+  current = { conn, ch };
+  log(`[mq] đã nối ${mqHost(url)}, đang chờ job trên "payments" và "refunds"`);
+  const lost = () => {
+    if (current?.conn !== conn) return;
+    current = null;
+    if (stopping) return;
+    log(`[mq] mất kết nối tới ${mqHost(url)} → nối lại sang nút khác`);
+    connectLoop();
+  };
+  conn.on('close', lost);
+  ch.on('close', () => { if (!stopping) conn.close().catch(() => {}); });
+}
+
+async function connectLoop() {
+  for (let i = 1; !stopping; i++) {
+    try {
+      await startConsuming();
+      return;
+    } catch (err) {
+      if (i === 1 || i % 10 === 0) log(`[mq] chưa kết nối được (lần ${i}): ${err.message}`);
+      await sleep(Math.min(500 * i, 3000));
+    }
+  }
+}
+
+async function main() {
+  // Nhịp tim cho trang Vận hành (hạng mục 4: thấy được 2 worker sống/chết)
+  const startedAt = Date.now();
+  const beat = () => redis.set(`node:${NAME}`, JSON.stringify({
+    name: NAME, kind: 'worker', startedAt, at: Date.now(), mq: current ? 'ok' : 'đang nối lại',
+  }), 'EX', 6).catch(() => {});
+  beat();
+  setInterval(beat, 2000);
+  await connectLoop();
 
   const shutdown = async () => {
     log('dừng');
+    stopping = true;
     await redis.del(`node:${NAME}`).catch(() => {});
-    await ch.close().catch(() => {});
-    await conn.close().catch(() => {});
+    await current?.ch.close().catch(() => {});
+    await current?.conn.close().catch(() => {});
     process.exit(0);
   };
   process.on('SIGTERM', shutdown);

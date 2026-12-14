@@ -24,15 +24,28 @@ const Redis = require('ioredis');
 const { Emitter } = require('@socket.io/redis-emitter');
 
 const NAME = process.env.LISTENER_NAME || 'expiry-listener';
-const url = process.env.REDIS_URL || 'redis://localhost:6380';
+// Giai đoạn 3: Redis qua Sentinel. Sau failover, ioredis tự nối sang master mới và tự đăng ký lại
+// kênh __keyevent@0__:expired (autoResubscribe). Tin hết hạn rơi vào khoảng chuyển đổi (vài giây) thì
+// quét đối chiếu bù lại – vì vậy master MỚI cũng phải bật notify-keyspace-events (xem redis/start-redis.sh).
+function redisArgs() {
+  const list = process.env.REDIS_SENTINELS;
+  if (!list) return [process.env.REDIS_URL || 'redis://localhost:6380', { password: process.env.REDIS_PASSWORD }];
+  return [{
+    sentinels: list.split(',').map((h) => { const [host, port] = h.trim().split(':'); return { host, port: Number(port || 26379) }; }),
+    name: process.env.REDIS_MASTER_NAME || 'mymaster',
+    password: process.env.REDIS_PASSWORD,
+    failoverDetector: true,
+    reconnectOnError: (err) => (err.message.startsWith('READONLY') ? 2 : false),
+  }];
+}
 const LEASE_MS = Number(process.env.LEADER_LEASE_MS || 10000);
 const RENEW_MS = Number(process.env.LEADER_RENEW_MS || 3000);
 const RECONCILE_MS = Number(process.env.RECONCILE_MS || 30000);
 const LEADER_KEY = 'leader:expiry';
 const SNAPSHOT_KEY = 'expiry:known';
 
-const sub = new Redis(url);         // kết nối ở chế độ subscribe chỉ dùng để nghe
-const pub = new Redis(url);         // kết nối thường: lease, quét, phát sự kiện Socket.IO
+const sub = new Redis(...redisArgs());   // kết nối ở chế độ subscribe chỉ dùng để nghe
+const pub = new Redis(...redisArgs());   // kết nối thường: lease, quét, phát sự kiện Socket.IO
 const emitter = new Emitter(pub);
 const log = (...a) => console.log(new Date().toISOString(), `[${NAME}]`, ...a);
 
@@ -150,6 +163,8 @@ setInterval(tick, RENEW_MS);
 setInterval(() => { if (isLeader) reconcile().catch((e) => log('[reconcile]', e.message)); }, RECONCILE_MS);
 
 for (const c of [sub, pub]) c.on('error', (e) => console.error('[redis]', e.message));
+// Vừa nối lại (thường là sau failover) → quét đối chiếu ngay, bù các tin hết hạn bị lỡ trong lúc chuyển
+sub.on('ready', () => { if (isLeader) reconcile().catch((e) => log('[reconcile]', e.message)); });
 process.on('SIGTERM', async () => {
   // Tắt êm: trả lease để bản kia lên thay ngay, không phải chờ 10 giây
   await pub.leaseRelease(LEADER_KEY, NAME).catch(() => {});

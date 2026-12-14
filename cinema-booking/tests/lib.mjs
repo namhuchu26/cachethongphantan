@@ -25,10 +25,10 @@ export async function register(name) {
   return { token: r.accessToken, user: r.user };
 }
 
-/** Tạo phim + phòng (2 hàng × 8 ghế thường) + một suất chiếu sau `minutes` phút. */
-export async function makeShowtime(admin, label, minutes = 300) {
+/** Tạo phim + phòng (mặc định 2 hàng × 8 ghế thường) + một suất chiếu sau `minutes` phút. */
+export async function makeShowtime(admin, label, minutes = 300, layout = ['SSSSSSSS', 'SSSSSSSS']) {
   const movieId = ok(await api('/admin/movies', { method: 'POST', token: admin, body: { title: `${label} ${RUN}`, genre: 'Test', durationMin: 60 } }), 201).id;
-  const roomId = ok(await api('/admin/rooms', { method: 'POST', token: admin, body: { name: `${label} ${RUN}`, layout: ['SSSSSSSS', 'SSSSSSSS'] } }), 201).id;
+  const roomId = ok(await api('/admin/rooms', { method: 'POST', token: admin, body: { name: `${label} ${RUN}`, layout } }), 201).id;
   const startAt = new Date(Date.now() + minutes * 60000).toISOString();
   const id = ok(await api('/admin/showtimes', { method: 'POST', token: admin, body: { movieId, roomId, startAt, price: 60000 } }), 201).id;
   const seats = ok(await api(`/showtimes/${id}/seats`)).seats;
@@ -65,3 +65,11 @@ export async function waitFor(check, { timeoutMs = 30000, everyMs = 500, what = 
     await sleep(everyMs);
   }
 }
+
+/** Chạy SQL chỉ đọc trên PostgreSQL (để kiểm tra kết quả kịch bản) */
+export function sql(query) {
+  return docker('exec', 'cds-postgres', 'psql', '-U', process.env.POSTGRES_USER || 'cinema', '-d', process.env.POSTGRES_DB || 'cinema', '-tAc', query);
+}
+
+/** Số lần Docker đã khởi động lại container (để chứng minh "không bị khởi động lại") */
+export const restartCount = (name) => Number(docker('inspect', '-f', '{{.RestartCount}}', name));

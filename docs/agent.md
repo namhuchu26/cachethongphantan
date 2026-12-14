@@ -30,7 +30,7 @@ File này ghi lại mọi thứ đã làm trong dự án, để lần sau mở r
 
 ## 3. Trạng thái hiện tại
 
-**Cập nhật 14/12/2026 – xong giai đoạn 0, 1, 2 trên một máy (nhánh `hoan-thien-san-pham`).**
+**Cập nhật 14/12/2026 – xong giai đoạn 0, 1, 2, 3 trên một máy (nhánh `hoan-thien-san-pham`).**
 Kế hoạch 6 giai đoạn: https://claude.ai/artifact/SwfhrePg7Uvg1oWQSCVLG1
 
 | Giai đoạn | Nội dung | Trạng thái |
@@ -38,12 +38,13 @@ Kế hoạch 6 giai đoạn: https://claude.ai/artifact/SwfhrePg7Uvg1oWQSCVLG1
 | 0 | Sửa nền S1–S10 | ✅ (S8: còn thiếu 3 ảnh `docs/*.png`, phải xuất tay từ draw.io) |
 | 1 | Sản phẩm F1–F7: tài khoản 3 vai, Vé của tôi, QR + soát vé, quản trị, hủy vé/Saga, báo cáo, cổng thanh toán giả lập | ✅ |
 | 2 | Chịu lỗi trong code: Outbox, rate limit + `.env`, ghim khóa + fencing token, 2 worker + 2 listener bầu leader + đồng hồ chung | ✅ 14/12/2026 |
-| 3 | Redis Sentinel (D7) + RabbitMQ 3 nút quorum queue (D8) | ⏭ tiếp theo |
-| 4 | Cụm giả lập 3 nhóm trên máy này + Patroni/etcd (D11) + giám sát | chưa làm (cần tăng RAM Docker) |
+| 3 | Redis Sentinel (D7) + RabbitMQ 3 nút quorum queue (D8) | ✅ 14/12/2026 |
+| 4 | Cụm giả lập 3 nhóm trên máy này + Patroni/etcd (D11) + giám sát | ⏭ tiếp theo (Docker hiện 4 CPU / 8 GB) |
 | 5 | Lên 3 máy Windows thật qua Tailscale (D10) | chưa làm |
 
-Hệ thống hiện có **12 container**: nginx, booking-1/2/3, redis, postgres, rabbitmq, payment-gateway, payment-worker-1/2, expiry-listener-1/2.
-Kiểm thử: 16 unit + 21 tích hợp + 3 kịch bản chịu lỗi (D16–D18) + tải D2 – tất cả đạt.
+Hệ thống hiện có **19 container**: nginx, booking-1/2/3, redis-1/2/3, sentinel-1/2/3, postgres, rabbitmq-1/2/3, payment-gateway, payment-worker-1/2, expiry-listener-1/2.
+Còn **một điểm chết duy nhất** ở tầng dữ liệu: PostgreSQL (1 bản) – giai đoạn 4 (Patroni). Nginx cũng 1 bản (giai đoạn 4–5).
+Kiểm thử: 16 unit + 21 tích hợp + 5 kịch bản chịu lỗi (D7, D8, D16–D18) + tải D2 – tất cả đạt.
 
 Còn lại ngoài kế hoạch kỹ thuật: báo cáo cuối kỳ, slide, tập demo, xuất 3 ảnh sơ đồ.
 
@@ -95,6 +96,17 @@ Các điểm dưới đây khác thiết kế ban đầu. **Tài liệu đề t�
 ---
 
 ## Nhật ký
+
+### 14/12/2026 (lần 14) – Làm xong giai đoạn 3 (Redis Sentinel + cụm RabbitMQ)
+- **Redis: 3 nút (1 master + 2 replica) + 3 Sentinel** thay cho 1 Redis. Khác kế hoạch (2 nút): với `min-replicas-to-write 1` mà chỉ 2 nút thì chết replica là master từ chối ghi → nút nào chết cũng dừng hệ thống; 3 nút chịu được 1 nút bất kỳ (và khớp 3 máy ở giai đoạn 5). Mỗi nút bật AOF + volume riêng (master khởi động lại nhanh hơn thời gian Sentinel phát hiện mà không có dữ liệu thì replica đồng bộ theo → mất sạch). Vai trò master/replica nhớ trong `/data/redis.conf` (Sentinel CONFIG REWRITE), file sentinel cũng trong volume. Script `redis/start-redis.sh`, `start-sentinel.sh`; `.gitattributes` giữ LF cho `*.sh`, `*.conf`.
+- **Lỗi lớn gặp khi demo D7 lần đầu: Sentinel không bao giờ failover** (chỉ `+sdown`, không `+odown`). Nguyên nhân: Sentinel tra tên miền ĐỒNG BỘ; container đã dừng thì DNS Docker không trả lời (~4 giây mỗi lần) → sentinel đứng hình, không trả lời nhau. Sửa: mạng project cố định `172.28.10.0/24`, IP tĩnh cho redis (.11–.13), sentinel (.21–.23), rabbitmq (.31–.33), `resolve-hostnames no`, client nối bằng IP (cũng là cách làm của giai đoạn 5 với IP Tailscale). Trang Vận hành đổi IP → tên qua biến `INFRA_NAMES`. Client RabbitMQ cũng dùng IP vì lý do tương tự (Node tra DNS trên threadpool 4 luồng).
+- Client: `infra/redisOptions.js` (ioredis sentinel, `failoverDetector`, `reconnectOnError` cho READONLY); Booking, Worker, Listener đều nối qua Sentinel. Sau khi giữ ghế gọi `WAIT 1 100`. Lỗi Redis trong lúc chuyển (MaxRetries, READONLY, NOREPLICAS…) → 503 "đang chuyển đổi".
+- **RabbitMQ: 3 nút** (`rabbitmq/cluster.conf`: classic_config, `pause_minority`, tự bổ sung bản sao quorum), cùng Erlang cookie trong `.env`. Mọi hàng đợi (kể cả DLQ) là quorum (3 bản sao). Booking (`infra/mq.js`) và Worker nối lại ngay trong process sang nút khác (trước đây `process.exit(1)`), publish chờ xác nhận tối đa 3 giây. `/health` không còn đánh bản Booking là chết khi RabbitMQ lỗi (nhờ Outbox vẫn nhận đơn) – báo `degraded`.
+- **Tắt busy-wait của Erlang** (`+sbwt none …`): lúc rảnh mỗi nút RabbitMQ ngốn 30–85% CPU, làm tải D2 tụt còn ~590 request/giây; sau khi tắt còn < 1% CPU.
+- Unit test chạy TRONG container `booking-1` (`npm run test:unit` = `docker compose exec -T booking-1 npm test`) vì Redis giờ nằm sau Sentinel trong mạng Docker. Image booking có thêm thư mục `tests/`.
+- Trang Vận hành: khung "Hạ tầng dữ liệu" (Redis master, vai trò từng nút, số sentinel sống, epoch; RabbitMQ số nút, leader + bản sao của queue payments, bản Booking đang nối nút nào).
+- **Kết quả:** **D7** – tắt master giữa lúc 6 khách thao tác: Sentinel bầu master mới sau 4,4–6,3 giây (3 lần chạy), **0 request lỗi** (lệnh được ioredis giữ lại, chậm tối đa ~6 giây), 59 đơn tạo trong lúc đó đều PAID, 0 ghế 2 vé, Expiry Listener vẫn nhận sự kiện hết hạn trên master mới, master cũ quay lại làm replica sau ~4,5 giây, không bản Booking nào bị khởi động lại. **D8** – dừng leader của queue: leader mới, 3 tin còn nguyên; dừng thêm 1 nút (mất đa số): API vẫn trả 202 trong 14 ms, job nằm trong outbox; bật lại → relay gửi hết sau 7 giây; bật worker → 6/6 PAID. 16/16 unit, 21/21 tích hợp, D16–D18 vẫn đạt. Tải D2: 0 trùng, ~770–840 request/giây, p50 ≈ 170–190 ms (giai đoạn 2: ~950; chậm hơn do nhân bản Redis + AOF và 19 container trên 4 CPU).
+- Chuyển hạ tầng: hàng đợi RabbitMQ cũ đã kiểm tra trống trước khi gỡ `cds-rabbitmq`, `cds-redis` (gỡ bằng `--remove-orphans`). Volume cũ `cinema-booking_mqdata` không còn dùng, có thể xóa tay. Dữ liệu Redis cũ (phiên đăng nhập, lượt giữ) không chuyển → người dùng đăng nhập lại.
 
 ### 14/12/2026 (lần 13) – Làm xong giai đoạn 2 (chịu lỗi trong code)
 - Commit giai đoạn 0 + 1 + giao diện (`458d81e`) trước khi làm tiếp.

@@ -4,9 +4,19 @@ const num = (v, d) => (v === undefined || v === '' ? d : Number(v));
 module.exports = {
   port: num(process.env.PORT, 3000),
   serverName: process.env.SERVER_NAME || 'booking-local',
+  // Giai đoạn 3: Redis qua Sentinel (danh sách "host:port,…"); không đặt thì nối thẳng REDIS_URL
+  redisSentinels: process.env.REDIS_SENTINELS || '',
+  redisMasterName: process.env.REDIS_MASTER_NAME || 'mymaster',
+  redisPassword: process.env.REDIS_PASSWORD || undefined,
   redisUrl: process.env.REDIS_URL || 'redis://localhost:6380',
   databaseUrl: process.env.DATABASE_URL || 'postgres://cinema:cinema@localhost:5433/cinema',
-  amqpUrl: process.env.AMQP_URL || 'amqp://cinema:cinema@localhost:5672',
+  // Giai đoạn 3: cụm RabbitMQ – danh sách URL cách nhau bởi dấu phẩy, thử lần lượt
+  amqpUrls: (process.env.AMQP_URLS || process.env.AMQP_URL || 'amqp://cinema:cinema@localhost:5672').split(',').map((u) => u.trim()).filter(Boolean),
+  // "IP=tên,IP=tên" – chỉ để trang Vận hành hiển thị tên dễ đọc thay cho IP
+  infraNames: Object.fromEntries((process.env.INFRA_NAMES || '').split(',').filter(Boolean).map((p) => p.trim().split('='))),
+  rabbitMgmtUser: process.env.RABBITMQ_MGMT_USER || 'cinema',
+  rabbitMgmtPassword: process.env.RABBITMQ_MGMT_PASSWORD || 'cinema',
+  publishTimeoutMs: num(process.env.PUBLISH_TIMEOUT_MS, 3000),     // chờ RabbitMQ xác nhận tối đa
   gatewayUrl: process.env.GATEWAY_URL || 'http://localhost:4000',
 
   // Xác thực (F1)

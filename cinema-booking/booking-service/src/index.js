@@ -36,6 +36,8 @@ async function main() {
 
   // S5: health check thật – kiểm tra cả Redis, PostgreSQL, RabbitMQ.
   // Docker dùng nó để biết bản này đã sẵn sàng; đang tắt thì báo 503 để không nhận thêm việc.
+  // Giai đoạn 3: RabbitMQ lỗi KHÔNG làm bản này "chết" – nhờ Outbox, đơn vẫn nhận được và job
+  // được gửi khi cụm RabbitMQ hồi phục. Chỉ Redis + PostgreSQL là bắt buộc.
   app.get('/health', async (_req, res) => {
     const checks = {};
     const run = async (name, fn) => {
@@ -46,14 +48,20 @@ async function main() {
       run('postgres', () => pool.query('SELECT 1')),
       run('rabbitmq', () => mqHealthy()),
     ]);
-    const ok = !shuttingDown && Object.values(checks).every((v) => v === 'ok');
-    res.status(ok ? 200 : 503).json({ ok, server: config.serverName, shuttingDown, checks });
+    const ok = !shuttingDown && checks.redis === 'ok' && checks.postgres === 'ok';
+    const degraded = ok && checks.rabbitmq !== 'ok';
+    res.status(ok ? 200 : 503).json({ ok, degraded, server: config.serverName, shuttingDown, checks });
   });
   app.use('/api', routes);
 
   app.use((err, _req, res, _next) => {
     if (err.type === 'entity.too.large') err = Object.assign(new Error('Dữ liệu gửi lên quá lớn'), { status: 413 });
     if (err.type === 'entity.parse.failed') err = Object.assign(new Error('JSON không hợp lệ'), { status: 400 });
+    // Giai đoạn 3: Redis đang failover (master chết, Sentinel đang bầu master mới – vài giây)
+    if (!err.status && /MaxRetriesPerRequest|Connection is closed|READONLY|ECONNREFUSED|ETIMEDOUT|All sentinels are unreachable|NOREPLICAS/.test(`${err.name} ${err.message}`)) {
+      console.error(`[${config.serverName}] lỗi hạ tầng tạm thời:`, err.message);
+      err = Object.assign(new Error('Hệ thống đang chuyển đổi máy chủ dữ liệu, vui lòng thử lại sau vài giây'), { status: 503 });
+    }
     const status = err.status || 500;
     if (status >= 500) console.error(err);
     res.status(status).json({ error: err.message || 'Lỗi máy chủ', ...(err.extra || {}), server: config.serverName });

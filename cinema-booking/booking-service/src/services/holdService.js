@@ -14,7 +14,7 @@
 // ngược theo số mili giây còn lại (ttlMs) chứ không theo giờ của máy khách.
 const crypto = require('crypto');
 const { pool } = require('../infra/db');
-const { redis, redisNowMs } = require('../infra/redis');
+const { redis, redisNowMs, waitReplica } = require('../infra/redis');
 const config = require('../config');
 const { HttpError } = require('../errors');
 const { getSettings } = require('./settings');
@@ -144,6 +144,7 @@ async function holdSeats(user, showtimeId, rawSeatIds, existingToken) {
     : await holdUnsafe(user, st, seatIds, existingToken, holdTtl);
 
   if (r.added.length) {
+    await waitReplica(100);                     // giai đoạn 3: chờ ≥ 1 replica nhận khóa (≤ 100 ms)
     await redis.incr('stats:hold_ok');
     realtime.toShowtime(showtimeId, 'seats_held', { seatIds: r.added, userId: user.id });
   }

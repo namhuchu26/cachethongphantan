@@ -1,11 +1,14 @@
-// Kiểm thử khóa ghế với Redis thật (Redis của docker compose, cổng 6380 trên máy).
-// Chạy trên máy:  cd booking-service && npm ci && npm test
+// Kiểm thử khóa ghế với Redis thật.
+// Giai đoạn 3: Redis là cụm Sentinel nằm trong mạng Docker, nên test chạy TRONG container Booking
+// (nối qua Sentinel y như ứng dụng):   docker compose exec booking-1 npm test   (hoặc npm run test:unit)
 const test = require('node:test');
 const assert = require('node:assert');
 const Redis = require('ioredis');
 const { createSeatLock, seatKey, holdKey, holdSeatsKey, fenceKey } = require('../src/services/seatLock');
+const { redisArgs } = require('../src/infra/redisOptions');
 
-const redis = new Redis(process.env.REDIS_URL || 'redis://localhost:6380');
+const newClient = () => new Redis(...redisArgs());
+const redis = newClient();
 const lock = createSeatLock(redis);
 const ST = 9999; // suất chiếu giả, không đụng dữ liệu thật
 
@@ -124,7 +127,7 @@ test('BẬT khóa: 50 người tranh 1 ghế cùng lúc → đúng 1 người th
 
 test('TẮT khóa (holdUnsafe): race condition cho phép nhiều người cùng thắng', async () => {
   // Dùng nhiều kết nối như nhiều server thật
-  const clients = Array.from({ length: 10 }, () => new Redis(process.env.REDIS_URL || 'redis://localhost:6380'));
+  const clients = Array.from({ length: 10 }, newClient);
   const locks = clients.map((c) => createSeatLock(c));
   const results = await Promise.all(locks.map((l, i) => l.holdUnsafe(ST, [43], `u${i}:t${i}`, 60)));
   clients.forEach((c) => c.disconnect());

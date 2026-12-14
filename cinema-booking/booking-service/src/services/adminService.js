@@ -2,6 +2,7 @@
 const { pool } = require('../infra/db');
 const { redis } = require('../infra/redis');
 const { queueInfo } = require('../infra/mq');
+const { infraStatus } = require('./infraStatus');
 const config = require('../config');
 const { getSettings } = require('./settings');
 const realtime = require('../realtime/socket');
@@ -63,7 +64,10 @@ async function getStats() {
     'SELECT status, count(*)::int AS n FROM bookings GROUP BY status')).rows.map((r) => [r.status, r.n]));
   const tickets = (await pool.query(`SELECT count(*)::int AS n FROM tickets WHERE status = 'VALID'`)).rows[0].n;
   let queue = null;
-  try { queue = await queueInfo(); } catch { /* RabbitMQ không trả lời */ }
+  try {
+    queue = await queueInfo();
+    if (queue.connectedTo) queue.connectedTo = config.infraNames[queue.connectedTo.split(':')[0]] || queue.connectedTo;
+  } catch { /* RabbitMQ không trả lời */ }
 
   return {
     answeredBy: config.serverName,
@@ -74,6 +78,7 @@ async function getStats() {
     outbox: { unpublished: outbox, relayed: Number(relayed || 0) },
     reconciled: Number(reconciled || 0),
     chaosAllowed: config.allowChaos,
+    infra: await infraStatus(),                      // giai đoạn 3: Redis master, cụm RabbitMQ
     bookings: {
       pending: byStatus.PENDING || 0, paid: byStatus.PAID || 0, failed: byStatus.FAILED || 0,
       cancelling: byStatus.CANCELLING || 0, cancelled: byStatus.CANCELLED || 0, refundFailed: byStatus.REFUND_FAILED || 0,

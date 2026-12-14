@@ -9,6 +9,9 @@ Giai đoạn 2 (chịu lỗi trong code): **Transactional Outbox** (đơn đã g
 **rate limit phân tán** trên Redis, **ghim khóa + fencing token** (người đang giữ khóa hợp lệ luôn thắng),
 **2 Payment Worker + 2 Expiry Listener bầu leader bằng lease**, và **một đồng hồ chung** (giờ của Redis).
 
+Giai đoạn 3 (hạ tầng chịu lỗi): **Redis 1 master + 2 replica với 3 Sentinel** tự bầu master mới khi master chết,
+và **cụm RabbitMQ 3 nút với quorum queue** (Raft) – chết 1 nút không mất tin, không ngừng nhận thanh toán.
+
 Sơ đồ kiến trúc, luồng đặt vé và vòng đời ghế: `../docs/so-do-du-an.drawio` (mở bằng https://app.diagrams.net
 hoặc extension "Draw.io Integration" của VS Code). Kế hoạch hoàn thiện: xem `../docs/agent.md`.
 
@@ -19,10 +22,11 @@ Yêu cầu: Docker Desktop đang chạy, Node.js 18+ (để chạy test và ki�
 ```bash
 cd cinema-booking
 cp .env.example .env                     # lần đầu: mật khẩu, secret – rồi ĐỔI giá trị trong .env
-docker compose up -d --build --wait      # lần đầu mất vài phút; 12 container phải "healthy"/"running"
+docker compose up -d --build --wait      # lần đầu mất vài phút; 19 container phải "healthy"/"running"
 ```
 
-Mật khẩu PostgreSQL, RabbitMQ, `JWT_SECRET`, `QR_SECRET`, mật khẩu admin nằm trong `.env` (không commit).
+Mật khẩu PostgreSQL, RabbitMQ, Redis, Erlang cookie, `JWT_SECRET`, `QR_SECRET`, mật khẩu admin nằm trong `.env` (không commit).
+Máy đã có `.env` từ giai đoạn 2 thì thêm 2 dòng `REDIS_PASSWORD=…` và `RABBITMQ_ERLANG_COOKIE=…` (xem `.env.example`).
 Thiếu `.env` thì `docker compose` dừng ngay và báo lỗi.
 
 Đổi `db/schema.sql` hoặc `db/seed.sql` thì phải tạo lại dữ liệu: `docker compose down -v && docker compose up -d --build --wait`.
@@ -34,7 +38,7 @@ Muốn giữ dữ liệu cũ của giai đoạn 1 thì chạy `db/migrations/002
 | http://localhost:8080/checkin.html | Soát vé bằng camera hoặc nhập mã (nhân viên) |
 | http://localhost:8080/admin.html | Quản trị: suất chiếu, phim, phòng + sơ đồ ghế, đơn hàng, người dùng, báo cáo, nhật ký, cổng thanh toán |
 | http://localhost:8080/dashboard.html | Vận hành: server sống/chết, bật/tắt khóa, hàng đợi, sơ đồ ghế realtime |
-| http://localhost:15673 | Trang quản trị RabbitMQ (tài khoản `RABBITMQ_USER` / `RABBITMQ_PASSWORD` trong `.env`) |
+| http://localhost:15673, 15674, 15675 | Trang quản trị RabbitMQ của nút 1, 2, 3 (tài khoản `RABBITMQ_USER` / `RABBITMQ_PASSWORD` trong `.env`) |
 
 ### Tài khoản demo
 
@@ -51,15 +55,16 @@ Dữ liệu mẫu có **suất 7 bắt đầu 90 phút sau khi tạo database** 
 trước giờ chiếu; ngừng bán 15 phút trước giờ chiếu; khách hủy vé được trước giờ chiếu 2 giờ). Xem lại sau đó thì
 vào Quản trị → Suất chiếu → thêm suất mới. (`loadtest/rush.js` tự tạo suất riêng "Kiểm thử tải", không cần suất mẫu.)
 
-## Các thành phần (12 container)
+## Các thành phần (19 container)
 
 | Container | Vai trò |
 | --- | --- |
 | `cds-nginx` | Load balancer, chia request round-robin cho 3 Booking Server, tự bỏ qua server chết; phục vụ frontend |
 | `booking-1`, `booking-2`, `booking-3` | Booking Server (Node.js + Express + Socket.IO), stateless, cùng một code; health check kiểm tra Redis + PostgreSQL + RabbitMQ; tắt êm khi nhận SIGTERM; mỗi bản chạy vòng **relay outbox** và job dọn đơn PENDING quá 10 phút |
-| `cds-redis` | Khóa ghế (TTL) + lượt giữ, **fencing token**, refresh token, mốc thu hồi phiên, cấu hình dùng chung, **bộ đếm rate limit**, **lease bầu leader**, nhịp tim, Pub/Sub (Socket.IO, vô hiệu hóa cache); lệnh `TIME` là **đồng hồ chung** |
+| `cds-redis-1`, `-2`, `-3` | Redis: 1 master + 2 replica (ghi đĩa AOF). Khóa ghế (TTL) + lượt giữ, **fencing token**, refresh token, mốc thu hồi phiên, cấu hình dùng chung, **bộ đếm rate limit**, **lease bầu leader**, nhịp tim, Pub/Sub (Socket.IO, vô hiệu hóa cache); lệnh `TIME` là **đồng hồ chung**. Master bị cô lập khỏi mọi replica thì từ chối ghi (`min-replicas-to-write 1`) |
+| `cds-sentinel-1`, `-2`, `-3` | Redis Sentinel: theo dõi master, 2/3 đồng ý master chết thì bầu replica lên thay; client hỏi sentinel "master hiện tại là ai" |
 | `cds-postgres` | Người dùng, phim, phòng, ghế, suất chiếu (chống trùng lịch bằng EXCLUDE), đơn, vé (`UNIQUE (showtime_id, seat_id) WHERE VALID`), **`seat_fence`** (fencing token lớn nhất mỗi ghế), **`outbox`**, hoàn tiền, nhật ký |
-| `cds-rabbitmq` | Hàng đợi `payments` và `refunds` (durable), mỗi hàng đợi có dead-letter queue |
+| `cds-rabbitmq-1`, `-2`, `-3` | Cụm RabbitMQ 3 nút. Hàng đợi `payments`, `refunds` + dead-letter queue đều là **quorum queue** (3 bản sao, Raft): tin được ghi lên đa số nút rồi mới xác nhận |
 | `payment-gateway` | Cổng thanh toán giả lập (vai ngân hàng bên ngoài): trừ tiền / hoàn tiền có idempotency key, chọn được chế độ lỗi để demo |
 | `payment-worker-1`, `payment-worker-2` | Thanh toán đơn mới (**ghim khóa → trừ tiền → ghi vé có kiểm tra fencing token**), hoàn tiền khi hủy (Saga), xử lý dead-letter queue. RabbitMQ chia job cho 2 bản; bản chết thì job chưa ACK được giao lại |
 | `expiry-listener-1`, `expiry-listener-2` | Nghe sự kiện hết hạn khóa ghế của Redis, báo trình duyệt đổi ghế về trống. **Bầu leader bằng lease** (chỉ leader phát), leader **quét đối chiếu** 30 giây/lần để bù tin bị lỡ |
@@ -73,6 +78,8 @@ cinema-booking/
 ├── .env.example                          # mẫu mật khẩu / secret → cp sang .env
 ├── db/schema.sql, db/seed.sql            # bảng + dữ liệu mẫu (3 phim, 2 phòng, 7 suất)
 ├── db/migrations/002-giai-doan-2.sql     # chuyển database cũ sang giai đoạn 2, không mất dữ liệu
+├── redis/start-redis.sh, start-sentinel.sh  # khởi động nút Redis / Sentinel (vai trò nhớ trong volume)
+├── rabbitmq/cluster.conf                 # 3 nút tự ghép cụm, pause_minority, tự bổ sung bản sao quorum
 ├── booking-service/
 │   ├── src/index.js                      # khởi động, /health, tắt êm (S4)
 │   ├── src/middleware/auth.js            # JWT + thu hồi phiên tức thì qua Redis (F1)
@@ -86,6 +93,9 @@ cinema-booking/
 │   ├── src/services/adminCatalogService.js  # quản trị phim, phòng + sơ đồ ghế, suất chiếu
 │   ├── src/services/authService.js, userAdminService.js, adminBookingService.js, reportService.js, audit.js
 │   ├── src/routes/index.js               # toàn bộ REST API
+│   ├── src/infra/redisOptions.js         # ★ nối Redis qua Sentinel (tự sang master mới sau failover)
+│   ├── src/infra/mq.js                   # ★ nối cụm RabbitMQ, tự nối lại sang nút khác, khai báo quorum queue
+│   ├── src/services/infraStatus.js       # trạng thái Redis master / cụm RabbitMQ cho trang Vận hành
 │   └── tests/seatLock.test.js            # 16 unit test khóa ghế / lượt giữ / fencing / ghim (Redis thật)
 ├── payment-worker/src/worker.js          # ★ ghim khóa, fencing, ACK thủ công, retry, DLQ, idempotent, hoàn tiền bù trừ
 ├── payment-gateway/src/server.js         # cổng thanh toán giả lập (F7)
@@ -93,7 +103,7 @@ cinema-booking/
 ├── frontend/                             # index, login, seats, my-tickets, ticket, account, checkin, admin, dashboard
 ├── tests/integration.test.mjs            # 14 test tích hợp trên cả hệ thống
 ├── tests/giai-doan-2.test.mjs            # 7 test tích hợp giai đoạn 2 (outbox có làm sập thật, rate limit…)
-├── scenarios/                            # kịch bản chịu lỗi cần tắt/bật container: D16, D17, D18
+├── scenarios/                            # kịch bản chịu lỗi cần tắt/bật container: D7, D8, D16, D17, D18
 └── loadtest/rush.js                      # kiểm thử tải 5.000 request vào 100 ghế
 ```
 
@@ -102,10 +112,9 @@ cinema-booking/
 Cần hệ thống đang chạy (`docker compose up -d --build --wait`).
 
 ```bash
-cd booking-service && npm ci && cd ..      # lần đầu: cài thư viện cho unit test
-npm run test:all                           # 16 unit test + 21 test tích hợp
+npm run test:all                           # 16 unit test (chạy TRONG booking-1, nối Redis qua Sentinel) + 21 test tích hợp
 node loadtest/rush.js                      # D2: 5.000 request vào 100 ghế (lần đầu tự tạo 300 tài khoản khách)
-npm run scenarios                          # D16–D18: tắt/bật container thật (mất khoảng 2 phút)
+npm run scenarios                          # D7, D8, D16–D18: tắt/bật container thật (mất khoảng 4 phút)
 ```
 
 GitHub Actions (`.github/workflows/test.yml`) chạy toàn bộ những lệnh trên mỗi lần push.
@@ -120,6 +129,8 @@ GitHub Actions (`.github/workflows/test.yml`) chạy toàn bộ những lệnh t
 | D4 | Booking Server chết | `docker stop booking-2` (tắt êm: phục vụ nốt request đang chạy) → trang Vận hành báo CHẾT, đặt vé vẫn chạy. `docker start booking-2`. |
 | D5 | Worker chết | `docker stop payment-worker-1 payment-worker-2`, thanh toán → đơn nằm chờ (hàng đợi = 1). `docker start payment-worker-1 payment-worker-2` → PAID (nếu chưa ai giữ lại ghế trong lúc chờ – xem D16). |
 | D6 | Gửi trùng thanh toán | Trang chọn ghế: giữ ghế rồi bấm "Thử gửi trùng thanh toán 2 lần" → 2 request cùng Idempotency-Key chỉ tạo 1 đơn. |
+| D7 | Redis master chết | `node scenarios/d07-redis-failover.mjs`. Hoặc tay: Vận hành xem "Redis master: ★ redis-1" → `docker stop cds-redis-1` (thay bằng master hiện tại) → khoảng 4–6 giây sau thẻ đổi sang master mới, đặt vé vẫn chạy (request chỉ chậm vài giây, không lỗi) → `docker start cds-redis-1` → nó quay lại làm replica. Chạy lại để failover qua lại. |
+| D8 | Nút RabbitMQ chết | `node scenarios/d08-rabbitmq-node.mjs`. Hoặc tay: tắt 2 worker, đặt 3 vé → `docker stop` nút đang là leader của queue payments (xem Vận hành) → leader mới, 3 tin còn nguyên, đặt thêm vé được. Tắt thêm 1 nút → mất đa số: queue ngừng nhận, nhưng API vẫn nhận đơn (nằm trong outbox) → bật lại các nút → relay gửi, bật worker → mọi đơn PAID. |
 | D12 | Hai cửa soát cùng quét một vé | Mở `checkin.html` ở 2 tab (đăng nhập `staff`), dán cùng một mã QR, bấm gần như cùng lúc → đúng một tab "MỜI VÀO", tab kia "VÉ ĐÃ DÙNG". |
 | D13 | Đổi giá có hiệu lực trên mọi bản | Quản trị → Suất chiếu → Sửa giá → tải lại trang chọn ghế nhiều lần (badge "API: booking-x" đổi) → luôn là giá mới. |
 | D14 | Cổng thanh toán treo | Quản trị → Cổng thanh toán → "Treo" → mua vé → `docker compose logs -f payment-worker`: quá thời gian chờ → hỏi lại cổng → PAID, cổng chỉ có 1 lệnh trừ tiền. |
@@ -135,7 +146,10 @@ GitHub Actions (`.github/workflows/test.yml`) chạy toàn bộ những lệnh t
 ```bash
 docker compose logs -f payment-worker-1 payment-worker-2 expiry-listener-1 expiry-listener-2   # worker, listener (ai là leader)
 docker compose logs -f booking-1 booking-2 booking-3
-docker exec -it cds-redis redis-cli keys 'seat:*'        # xem khóa ghế trên Redis
+docker exec cds-sentinel-1 redis-cli -p 26379 sentinel get-master-addr-by-name mymaster   # Redis master hiện tại (IP)
+docker exec -it cds-redis-1 redis-cli info replication    # vai trò của nút 1 (thay số 1/2/3)
+docker exec -it cds-redis-1 redis-cli --scan --pattern 'seat:*'   # khóa ghế (chạy trên master)
+docker exec cds-rabbitmq-1 rabbitmq-queues quorum_status payments # leader / bản sao của queue payments
 docker exec -it cds-postgres psql -U cinema -c "select status, count(*) from bookings group by status"
 ```
 
