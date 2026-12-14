@@ -28,7 +28,6 @@
 const amqp = require('amqplib');
 const crypto = require('crypto');
 const Redis = require('ioredis');
-const { Pool } = require('pg');
 const { Emitter } = require('@socket.io/redis-emitter');
 
 const NAME = process.env.WORKER_NAME || 'payment-worker';
@@ -38,7 +37,8 @@ const MAX_RETRIES = 3;
 const GATEWAY = process.env.GATEWAY_URL || 'http://localhost:4000';
 const GATEWAY_TIMEOUT_MS = Number(process.env.GATEWAY_TIMEOUT_MS || 5000);
 
-const pool = new Pool({ connectionString: process.env.DATABASE_URL, max: 5 });
+// Giai đoạn 4: bản cụm tự tìm bản chính PostgreSQL qua Patroni (xem db.js)
+const { pool, isDbOutage } = require('./db');
 // Giai đoạn 3: Redis qua Sentinel (tự nối sang master mới sau failover), xem booking-service/src/infra/redisOptions.js
 function redisArgs() {
   const list = process.env.REDIS_SENTINELS;
@@ -48,14 +48,14 @@ function redisArgs() {
     name: process.env.REDIS_MASTER_NAME || 'mymaster',
     password: process.env.REDIS_PASSWORD,
     failoverDetector: true,
-    reconnectOnError: (err) => (err.message.startsWith('READONLY') ? 2 : false),
+    reconnectOnError: (err) => (/^(READONLY|NOREPLICAS)/.test(err.message) ? 2 : false),
+    retryStrategy: (times) => Math.min(times * 200, 1000),
   }];
 }
 const AMQP_URLS = (process.env.AMQP_URLS || process.env.AMQP_URL || 'amqp://localhost:5672').split(',').map((u) => u.trim()).filter(Boolean);
 const QUORUM = { 'x-queue-type': 'quorum' };
 const redis = new Redis(...redisArgs());
 const emitter = new Emitter(redis);   // phát sự kiện Socket.IO tới mọi Booking Server qua Redis
-pool.on('error', (e) => log('[db]', e.message));
 redis.on('error', (e) => log('[redis]', e.message));
 
 // Hạng mục 3 – ghim khóa. ARGV: [giá trị lượt giữ, giá trị đã ghim, ttl].
@@ -199,12 +199,19 @@ async function markFailed(job, reason) {
 }
 
 async function processPayment(job) {
+  // FOR UPDATE: câu này bị TỪ CHỐI trên bản chỉ đọc (25006) → db.js tìm lại bản chính rồi thử lại.
+  // Một SELECT thường trên bản phụ / bản chính cũ vừa bị hạ cấp sẽ "thành công" với dữ liệu cũ (xem D11).
   const pre = await pool.query(
     `SELECT b.status, b.total, s.status AS showtime_status FROM bookings b
-       JOIN showtimes s ON s.id = b.showtime_id WHERE b.id = $1`, [job.bookingId]);
+       JOIN showtimes s ON s.id = b.showtime_id WHERE b.id = $1 FOR UPDATE OF b`, [job.bookingId]);
   const status = pre.rows[0]?.status;
+  if (!status) {
+    // Outbox ghi job CÙNG transaction với đơn: có job là chắc chắn có đơn. Không thấy đơn = đang đọc nhầm
+    // chỗ (hoặc đơn bị xóa khi reset demo) → coi là lỗi TẠM THỜI, không ACK bỏ job như trước.
+    throw new Error(`chưa thấy đơn ${job.bookingId} trong bản chính – thử lại`);
+  }
   if (status !== 'PENDING') {
-    log(`[SKIP] booking ${job.bookingId} đã xử lý trước đó (${status || 'không tồn tại'})`);
+    log(`[SKIP] booking ${job.bookingId} đã xử lý trước đó (${status})`);
     // Đơn đã bị đánh FAILED (vd. job dọn đơn quá hạn) mà lần giao trước đã lỡ trừ tiền → hoàn lại
     if (status === 'FAILED') await compensate(job.bookingId, pre.rows[0].total).catch(() => {});
     return;
@@ -286,10 +293,11 @@ async function processPayment(job) {
 async function processRefund(job) {
   const { rows } = await pool.query(
     `SELECT b.id, b.status, b.total, b.user_id, b.showtime_id, b.payment_ref, rf.status AS refund_status
-       FROM bookings b JOIN refunds rf ON rf.booking_id = b.id WHERE b.id = $1`, [job.bookingId]);
+       FROM bookings b JOIN refunds rf ON rf.booking_id = b.id WHERE b.id = $1 FOR UPDATE OF b`, [job.bookingId]);
   const b = rows[0];
-  if (!b || b.status !== 'CANCELLING') {
-    log(`[SKIP] refund ${job.bookingId}: trạng thái ${b?.status || 'không tồn tại'}`);
+  if (!b) throw new Error(`chưa thấy đơn hủy ${job.bookingId} trong bản chính – thử lại`);   // như processPayment
+  if (b.status !== 'CANCELLING') {
+    log(`[SKIP] refund ${job.bookingId}: trạng thái ${b.status}`);
     return;
   }
   // Bước 1: hoàn tiền ở cổng thanh toán (idempotent theo bookingId)
@@ -378,6 +386,12 @@ function consume(ch, queue, handle, onBusinessError) {
       if (err instanceof BusinessError) {            // lỗi nghiệp vụ: không thử lại
         await onBusinessError(job, err.message).catch((e) => log(`[${queue}] xử lý lỗi thất bại:`, e.message));
         safe(() => ch.ack(msg));
+      } else if (isDbOutage(err) || /MaxRetriesPerRequest|Connection is closed|READONLY|All sentinels/.test(err.message)) {
+        // Giai đoạn 4: PostgreSQL/Redis đang chuyển bản chính (~30 giây). Không phải lỗi của đơn → chờ rồi
+        // trả lại hàng đợi, KHÔNG tính vào số lần thử (nếu tính, đơn sẽ vào DLQ và bị FAILED oan).
+        log(`[CHỜ HẠ TẦNG] ${queue} ${job.bookingId}: ${err.message} → thử lại sau 3 giây`);
+        await sleep(3000);
+        safe(() => ch.nack(msg, false, true));
       } else if (retries < MAX_RETRIES) {            // lỗi tạm thời (DB/Redis/cổng chập chờn): thử lại
         log(`[RETRY ${retries + 1}/${MAX_RETRIES}] ${queue} ${job.bookingId}: ${err.message}`);
         await sleep(2000);

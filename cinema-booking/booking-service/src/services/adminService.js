@@ -1,5 +1,5 @@
 // Số liệu cho dashboard vận hành + các thao tác phục vụ demo.
-const { pool } = require('../infra/db');
+const { pool, dbStatus } = require('../infra/db');
 const { redis } = require('../infra/redis');
 const { queueInfo } = require('../infra/mq');
 const { infraStatus } = require('./infraStatus');
@@ -78,7 +78,7 @@ async function getStats() {
     outbox: { unpublished: outbox, relayed: Number(relayed || 0) },
     reconciled: Number(reconciled || 0),
     chaosAllowed: config.allowChaos,
-    infra: await infraStatus(),                      // giai đoạn 3: Redis master, cụm RabbitMQ
+    infra: { ...(await infraStatus()), postgres: await dbStatus().catch(() => null) }, // giai đoạn 3–4
     bookings: {
       pending: byStatus.PENDING || 0, paid: byStatus.PAID || 0, failed: byStatus.FAILED || 0,
       cancelling: byStatus.CANCELLING || 0, cancelled: byStatus.CANCELLED || 0, refundFailed: byStatus.REFUND_FAILED || 0,

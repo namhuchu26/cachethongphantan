@@ -3,9 +3,11 @@ const { redisArgs } = require('./redisOptions');
 
 // Client chính cho lệnh thường, hai client cho Socket.IO Redis adapter (pub/sub),
 // và một client riêng để nghe sự kiện "catalog_changed" (F4: vô hiệu hóa cache giữa các bản).
-// maxRetriesPerRequest 4: trong lúc failover (vài giây) lệnh được giữ lại và gửi lại khi đã nối
-// sang master mới; quá số lần thử mới báo lỗi (→ 503 cho khách, xem index.js).
-const redis = new Redis(...redisArgs({ maxRetriesPerRequest: 4 }));
+// Trong lúc failover lệnh được GIỮ LẠI và gửi khi đã nối sang master mới: thử lại tối đa 20 lần,
+// giãn dần tới 1 giây/lần (~15 giây, đủ cho Sentinel bầu master mới ~4–6 giây). Giai đoạn 4 đo được:
+// nếu chỉ cho 4 lần thử, khi tiến trình Redis chết mà máy vẫn sống (kết nối bị TỪ CHỐI ngay) thì 4 lần
+// thử hết trong ~0,5 giây → khách nhận lỗi trước khi kịp có master mới. Quá 20 lần mới báo 503.
+const redis = new Redis(...redisArgs({ maxRetriesPerRequest: 20 }));
 const pubClient = redis.duplicate();
 const subClient = redis.duplicate();
 const eventSub = redis.duplicate();

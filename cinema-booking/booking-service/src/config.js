@@ -10,6 +10,13 @@ module.exports = {
   redisPassword: process.env.REDIS_PASSWORD || undefined,
   redisUrl: process.env.REDIS_URL || 'redis://localhost:6380',
   databaseUrl: process.env.DATABASE_URL || 'postgres://cinema:cinema@localhost:5433/cinema',
+  // Giai đoạn 4: cụm PostgreSQL do Patroni quản lý. Có PATRONI_URLS thì bỏ qua DATABASE_URL, tự tìm bản chính.
+  patroniUrls: (process.env.PATRONI_URLS || '').split(',').map((u) => u.trim()).filter(Boolean),
+  patroniSelf: process.env.PATRONI_SELF || '',     // Patroni trên chính máy này (hỏi trước, đọc bản phụ tại chỗ)
+  selfIp: process.env.SELF_IP || '',
+  dbUser: process.env.DB_USER || 'cinema',
+  dbPassword: process.env.DB_PASSWORD || '',
+  dbName: process.env.DB_NAME || 'cinema',
   // Giai đoạn 3: cụm RabbitMQ – danh sách URL cách nhau bởi dấu phẩy, thử lần lượt
   amqpUrls: (process.env.AMQP_URLS || process.env.AMQP_URL || 'amqp://cinema:cinema@localhost:5672').split(',').map((u) => u.trim()).filter(Boolean),
   // "IP=tên,IP=tên" – chỉ để trang Vận hành hiển thị tên dễ đọc thay cho IP

@@ -7,19 +7,20 @@
 // Phần 2: tắt CẢ HAI listener, để một ghế hết hạn (tin "hết hạn" của Redis mất luôn vì không ai
 //         nghe), rồi bật lại → leader mới quét đối chiếu ngay và báo lại ghế đó.
 import assert from 'node:assert/strict';
-import { api, ok, login, register, makeShowtime, hold, docker, waitFor, ADMIN, sleep } from '../tests/lib.mjs';
+import { api, ok, login, register, makeShowtime, hold, docker, waitFor, topology, ADMIN, sleep } from '../tests/lib.mjs';
 
-const LISTENERS = ['expiry-listener-1', 'expiry-listener-2'];
 const say = (...a) => console.log('  ', ...a);
 const admin = await login(ADMIN);
+const topo = await topology(admin);
+const LISTENERS = topo.listeners;
 const stats = async () => ok(await api('/admin/stats', { token: admin }));
 const leaderName = async () => (await stats()).nodes.find((n) => n.leader)?.name;
 
 console.log('\n── Phần 1: leader chết đột ngột ──');
 const { value: oldLeader } = await waitFor(leaderName, { timeoutMs: 15000, what: 'có leader' });
 say(`leader hiện tại: ${oldLeader}`);
-docker('kill', oldLeader);
-say(`docker kill ${oldLeader}`);
+docker('kill', topo.container(oldLeader));
+say(`docker kill ${topo.container(oldLeader)}`);
 const t0 = Date.now();
 const { value: newLeader } = await waitFor(async () => {
   const l = (await stats()).nodes.find((n) => n.leader && n.name !== oldLeader);
@@ -28,7 +29,7 @@ const { value: newLeader } = await waitFor(async () => {
 const failoverMs = Date.now() - t0;
 say(`${newLeader} lên làm leader sau ${(failoverMs / 1000).toFixed(1)} giây`);
 assert.ok(failoverMs <= 14000, 'phải lên thay trong thời hạn lease (10 s) + chu kỳ gia hạn (3 s)');
-docker('start', oldLeader);
+docker('start', topo.container(oldLeader));
 say(`bật lại ${oldLeader} → làm dự phòng`);
 
 console.log('\n── Phần 2: cả hai listener cùng chết lúc ghế hết hạn ──');

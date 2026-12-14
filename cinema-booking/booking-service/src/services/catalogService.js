@@ -1,5 +1,5 @@
 // Phim, suất chiếu, sơ đồ ghế (phía khách).
-const { pool } = require('../infra/db');
+const { pool, readPool } = require('../infra/db');
 const { redis, eventSub } = require('../infra/redis');
 const config = require('../config');
 const { createSeatLock, SOLD } = require('./seatLock');
@@ -74,7 +74,7 @@ const movieDto = (m) => ({
 });
 
 async function listMovies() {
-  const { rows } = await pool.query(
+  const { rows } = await readPool.query(            // giai đoạn 4: đọc bản phụ tại chỗ (chấp nhận trễ vài trăm ms)
     `SELECT id, title, genre, duration_min, description, poster_version, (poster IS NOT NULL) AS has_poster
        FROM movies WHERE NOT hidden ORDER BY id`);
   return rows.map(movieDto);
@@ -82,7 +82,7 @@ async function listMovies() {
 
 /** Suất chiếu còn bán vé của một phim */
 async function listShowtimes(movieId) {
-  const { rows } = await pool.query(
+  const { rows } = await readPool.query(
     `SELECT s.id, s.start_at, s.price, s.vip_surcharge, r.name AS room_name
        FROM showtimes s JOIN rooms r ON r.id = s.room_id JOIN movies m ON m.id = s.movie_id
       WHERE s.movie_id = $1 AND s.status = 'scheduled' AND NOT m.hidden
@@ -92,7 +92,7 @@ async function listShowtimes(movieId) {
 }
 
 async function getPoster(movieId) {
-  const { rows } = await pool.query('SELECT poster, poster_mime, poster_version FROM movies WHERE id = $1', [movieId]);
+  const { rows } = await readPool.query('SELECT poster, poster_mime, poster_version FROM movies WHERE id = $1', [movieId]);
   if (!rows[0] || !rows[0].poster) throw new HttpError(404, 'Phim chưa có poster');
   return rows[0];
 }

@@ -22,6 +22,11 @@
   <div class="panel-title"><h3>Hạ tầng dữ liệu</h3><span class="faint small">Redis: 1 master + 2 replica, 3 Sentinel bầu master mới khi master chết (thử <code>docker stop cds-redis-1</code>) · RabbitMQ: cụm 3 nút, quorum queue (Raft) – thử <code>docker stop cds-rabbitmq-1</code></span></div>
   <div class="cards" id="infra"></div>
 
+  <section class="panel" id="clusterPanel" hidden>
+    <div class="panel-title"><h3>Bản đồ cụm 3 máy</h3><span class="faint small">Mỗi máy chạy một thành viên của mọi cụm · thử <code>node cluster/cum.mjs mat-mang 1</code> (cắt mạng máy 1) hoặc <code>may-chet 2</code></span></div>
+    <div class="table-wrap"><table class="list" id="clusterMap"></table></div>
+  </section>
+
   <section class="panel">
     <div class="panel-title"><h3>Điều khiển demo</h3></div>
     <div class="row" style="gap:28px">
@@ -114,6 +119,7 @@
           <div class="sub">${v.kind === 'worker' ? 'Payment Worker' : 'Expiry Listener'} · chạy ${ago(v.startedAt)}</div>
         </div>`).join('') : '<p class="faint">Không có worker/listener nào gửi nhịp tim.</p>';
       renderInfra(s.infra || {}, s.queue);
+      renderCluster(s);
       $('fencing').checked = s.settings.fencingEnabled;
       $('fencingText').innerHTML = s.settings.fencingEnabled
         ? 'Ghim khóa + fencing: <b style="color:var(--mine)">BẬT</b>'
@@ -149,7 +155,7 @@
 
   // Giai đoạn 3: Redis (Sentinel) + RabbitMQ (quorum queue)
   const dot = (ok) => `<span class="badge ${ok ? 'ok' : 'bad'}" style="padding:1px 8px">${ok ? 'sống' : 'chết'}</span>`;
-  function renderInfra({ redis, rabbitmq }, queue) {
+  function renderInfra({ redis, rabbitmq, postgres: pg }, queue) {
     const cards = [];
     if (redis) {
       cards.push(`<div class="card ${redis.master ? 'alive' : 'dead'}">
@@ -172,7 +178,44 @@
     } else {
       cards.push('<div class="card dead"><b>RabbitMQ</b><div class="sub">Không đọc được Management API của nút nào</div></div>');
     }
+    if (pg) {
+      const leader = pg.members.find((m) => m.role === 'leader');
+      cards.push(`<div class="card ${leader ? 'alive' : 'dead'}">
+        <div class="row" style="justify-content:space-between"><b>${App.icon('server', 'sm')} PostgreSQL (Patroni)</b>
+          <span class="badge ${leader ? 'warn' : 'bad'}">${leader ? `★ ${App.esc(leader.name)}` : 'ĐANG BẦU LẠI'}</span></div>
+        <div class="sub" style="margin-top:8px">${pg.members.map((m) => `${App.esc(m.name)} · ${PG_ROLE[m.role] || App.esc(m.role)} · ${App.esc(m.state)}${m.lag ? ` · trễ ${m.lag} B` : ''}`).join('<br>')}</div>
+        <div class="sub">Timeline ${leader?.timeline ?? '–'} (tăng 1 mỗi lần đổi bản chính) · ${App.esc($('answeredBy').textContent)} đọc danh mục từ ${App.esc(pg.readsFrom)}</div>
+      </div>`);
+    }
     $('infra').innerHTML = cards.join('');
+  }
+
+  // Giai đoạn 4: bản đồ cụm – vai trò của từng máy trong mọi cụm con
+  const PG_ROLE = { leader: '<b>bản chính</b>', sync_standby: 'bản phụ đồng bộ', replica: 'bản phụ' };
+  const machineOf = (name) => (String(name).match(/may\d+/) || [])[0];
+  function renderCluster(s) {
+    const pg = s.infra?.postgres;
+    if (!pg) { $('clusterPanel').hidden = true; return; }
+    $('clusterPanel').hidden = false;
+    const ms = ['may1', 'may2', 'may3'];
+    const cell = (ok, text) => `<span class="badge ${ok === null ? 'muted' : ok ? 'ok' : 'bad'}">${text}</span>`;
+    const rows = ms.map((m) => {
+      const bk = s.servers.find((x) => machineOf(x.name) === m);
+      const wk = s.nodes.find((x) => x.kind === 'worker' && machineOf(x.name) === m);
+      const ls = s.nodes.find((x) => x.kind === 'listener' && machineOf(x.name) === m);
+      const rd = s.infra.redis?.nodes.find((x) => x.host === m);
+      const rq = s.infra.rabbitmq?.nodes.find((x) => x.name === m);
+      const qLeader = s.infra.rabbitmq?.payments?.leader === m;
+      const pm = pg.members.find((x) => x.name === m);
+      return `<tr><td><b>${m}</b></td>
+        <td>${cell(bk ? bk.alive : false, bk?.alive ? 'sống' : 'chết')}</td>
+        <td>${cell(!!wk, wk ? 'sống' : 'chết')}</td>
+        <td>${cell(!!ls, ls ? (ls.leader ? '★ leader' : 'dự phòng') : 'chết')}</td>
+        <td>${cell(rd ? rd.alive : false, rd ? (rd.role === 'master' ? '★ master' : 'replica') + (rd.alive ? '' : ' (chết)') : 'chết')}</td>
+        <td>${cell(rq ? rq.running : false, rq?.running ? (qLeader ? '★ leader queue' : 'sống') : 'chết')}</td>
+        <td>${cell(pm ? ['running', 'streaming'].includes(pm.state) : false, pm ? (PG_ROLE[pm.role] || pm.role).replace(/<[^>]+>/g, '') + (['running', 'streaming'].includes(pm.state) ? '' : ` (${pm.state})`) : 'chết')}</td></tr>`;
+    });
+    $('clusterMap').innerHTML = `<thead><tr><th>Máy</th><th>Booking</th><th>Worker</th><th>Listener</th><th>Redis</th><th>RabbitMQ</th><th>PostgreSQL</th></tr></thead><tbody>${rows.join('')}</tbody>`;
   }
 
   async function loadMinimap() {

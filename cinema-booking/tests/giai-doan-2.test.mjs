@@ -99,12 +99,12 @@ test('API vận hành mới chỉ dành cho admin', async () => {
   assert.equal((await api('/admin/pay-extend', { method: 'PUT', token: admin, body: { seconds: 1 } })).status, 400);
 });
 
-test('Hạng mục 4 – 2 worker và 2 listener gửi nhịp tim, đúng 1 listener là leader', async () => {
+test('Hạng mục 4 – ≥ 2 worker và ≥ 2 listener gửi nhịp tim, đúng 1 listener là leader', async () => {
   const { value: s } = await waitFor(async () => {
     const r = ok(await api('/admin/stats', { token: admin }));
     return r.nodes.filter((n) => n.kind === 'worker').length >= 2 ? r : null;
   }, { timeoutMs: 10000, what: 'nhịp tim worker' });
-  assert.equal(s.nodes.filter((n) => n.kind === 'listener').length, 2);
+  assert.ok(s.nodes.filter((n) => n.kind === 'listener').length >= 2);   // bản một máy: 2, bản cụm: 3
   assert.equal(s.nodes.filter((n) => n.leader).length, 1);
   assert.ok(s.queue.consumers >= 2, 'RabbitMQ thấy ≥ 2 consumer trên hàng đợi payments');
 });

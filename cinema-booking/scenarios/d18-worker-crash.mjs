@@ -7,11 +7,11 @@
 // worker này gửi lại lệnh trừ tiền CÙNG idempotency key → cổng trả kết quả cũ, không trừ lần 2
 // → đơn PAID. Kiểm tra: đúng 1 lệnh trừ tiền ở cổng.
 import assert from 'node:assert/strict';
-import { api, ok, login, register, makeShowtime, hold, pay, waitBooking, docker, waitFor, ADMIN } from '../tests/lib.mjs';
+import { api, ok, login, register, makeShowtime, hold, pay, waitBooking, docker, waitFor, topology, ADMIN } from '../tests/lib.mjs';
 
-const WORKERS = ['payment-worker-1', 'payment-worker-2'];
 const say = (...a) => console.log('  ', ...a);
 const admin = await login(ADMIN);
+const WORKERS = (await topology(admin)).workers;
 ok(await api('/admin/gateway', { method: 'PUT', token: admin, body: { mode: 'success', delayMs: 6000 } }));
 const an = await register('d18-an');
 const st = await makeShowtime(admin, 'D18');
@@ -26,7 +26,7 @@ try {
   say(`${victim} đang xử lý (đang chờ cổng thanh toán) → docker kill ${victim}`);
   docker('kill', victim);
   const paid = await waitBooking(an.token, b.id, { timeoutMs: 40000 });
-  const other = WORKERS.find((w) => w !== victim);
+  const other = WORKERS.find((w) => w !== victim && docker('logs', '--since', since, w).includes(b.id));
   say(`đơn → ${paid.status}; ${other} log: ${docker('logs', '--since', since, other).split('\n').filter((l) => l.includes(b.id)).map((l) => l.replace(/^\S+ /, '')).join(' | ')}`);
   const charges = ok(await api('/admin/gateway/transactions', { token: admin }))
     .filter((t) => t.type === 'charge' && t.idempotencyKey === `charge-${b.id}`);

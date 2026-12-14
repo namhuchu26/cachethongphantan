@@ -5,7 +5,8 @@
 //   Hoàn tiền      = tổng tiền đã hoàn thành công, tính theo ngày hoàn
 //   Doanh thu thuần = gộp − hoàn tiền
 // Về sau (giai đoạn 4) các truy vấn tổng hợp này chạy trên replica để không làm chậm bản chính.
-const { pool } = require('../infra/db');
+// Báo cáo đọc bản phụ (giai đoạn 4): số liệu trễ vài trăm ms không sao, đỡ tải cho bản chính
+const { readPool: pool } = require('../infra/db');
 const { check } = require('../errors');
 
 const TZ = 'Asia/Ho_Chi_Minh';

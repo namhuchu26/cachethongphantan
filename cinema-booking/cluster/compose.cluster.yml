@@ -1,0 +1,222 @@
+# BẢN CỤM (giai đoạn 4) – MỘT file cho cả 3 máy, mỗi máy chạy với file biến môi trường riêng:
+#
+#   docker compose -p cds-may1 --env-file ../.env --env-file may1.env -f compose.cluster.yml up -d
+#   (dùng script:  node cluster/cum.mjs up   – dựng cả 3 máy giả lập + phần "ngoài cụm")
+#
+# Mỗi máy chạy một thành viên của MỌI cụm: Nginx, Booking, Worker, Listener, Redis + Sentinel,
+# RabbitMQ, PostgreSQL (Patroni) + etcd. Tắt hẳn một máy, 2 máy còn lại vẫn đủ đa số (2/3).
+#
+# GIẢ LẬP MỘT MÁY = MỘT NETWORK NAMESPACE: container "may" giữ địa chỉ của máy (SELF_IP); mọi
+# thành phần khác dùng chung mạng của nó (network_mode: service:may) nên cả máy có ĐÚNG MỘT địa chỉ,
+# mỗi thành phần một cổng – giống hệt một máy Windows thật có một IP Tailscale. Lên 3 máy thật
+# (giai đoạn 5) chỉ đổi file mayN.env: địa chỉ = IP Tailscale, và publish các cổng ra Windows.
+#   Cổng mỗi máy: 8080 Nginx · 3000 Booking · 6379 Redis · 26379 Sentinel · 5672/4369/25672/15672 RabbitMQ
+#                 5432 PostgreSQL · 8008 Patroni · 2379/2380 etcd · 9101 metrics Worker
+#   "Cắt mạng" một máy (giống tailscale down): node cluster/cum.mjs mat-mang 2
+
+x-app: &app
+  restart: unless-stopped
+  network_mode: service:may
+  depends_on: [may]
+
+x-redis-env: &redis-env
+  REDIS_SENTINELS: ${M1}:26379,${M2}:26379,${M3}:26379
+  REDIS_PASSWORD: ${REDIS_PASSWORD:?Thiếu ../.env}
+
+services:
+  # "Máy": giữ địa chỉ, tên máy, bảng tên các máy khác (extra_hosts – RabbitMQ cần), các cổng ra ngoài.
+  may:
+    image: alpine:3.20
+    container_name: cds-may${NODE}
+    hostname: may${NODE}
+    command: ["sleep", "infinity"]
+    init: true
+    restart: unless-stopped
+    networks:
+      cds-cluster: { ipv4_address: "${SELF_IP}" }
+    extra_hosts:
+      - "may1:${M1}"
+      - "may2:${M2}"
+      - "may3:${M3}"
+    ports:
+      - "${WEB_PORT}:8080"          # trang web qua Nginx của máy này
+      - "${MQ_UI_PORT}:15672"       # trang quản trị RabbitMQ của máy này
+
+  # ---------- etcd: kho Raft giữ "chìa khóa bản chính" PostgreSQL ----------
+  etcd:
+    <<: *app
+    image: quay.io/coreos/etcd:v3.5.17
+    container_name: cds-may${NODE}-etcd
+    command:
+      - etcd
+      - --name=etcd${NODE}
+      - --data-dir=/etcd-data
+      - --listen-peer-urls=http://0.0.0.0:2380
+      - --listen-client-urls=http://0.0.0.0:2379
+      - --initial-advertise-peer-urls=http://${SELF_IP}:2380
+      - --advertise-client-urls=http://${SELF_IP}:2379
+      - --initial-cluster=etcd1=http://${M1}:2380,etcd2=http://${M2}:2380,etcd3=http://${M3}:2380
+      - --initial-cluster-state=new
+      - --initial-cluster-token=cinemads
+    volumes: ["etcd:/etcd-data"]
+
+  # ---------- PostgreSQL + Patroni ----------
+  pg:
+    <<: *app
+    build: ../postgres-patroni
+    image: cds/postgres-patroni:4
+    container_name: cds-may${NODE}-pg
+    depends_on: [may, etcd]
+    stop_grace_period: 30s
+    environment:
+      NODE_NAME: may${NODE}
+      SELF_IP: ${SELF_IP}
+      ETCD_HOSTS: ${M1}:2379,${M2}:2379,${M3}:2379
+      PG_SUPERUSER_PASSWORD: ${PG_SUPERUSER_PASSWORD:?Thiếu ../.env}
+      PG_REPLICATION_PASSWORD: ${PG_REPLICATION_PASSWORD:?Thiếu ../.env}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-cinema}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ../db/schema.sql:/sql/01-schema.sql:ro
+      - ../db/seed.sql:/sql/02-seed.sql:ro
+
+  # ---------- Redis + Sentinel ----------
+  redis:
+    <<: *app
+    image: redis:7-alpine
+    container_name: cds-may${NODE}-redis
+    command: ["sh", "/scripts/start-redis.sh"]
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      REDISCLI_AUTH: ${REDIS_PASSWORD}
+      ANNOUNCE_HOST: ${SELF_IP}
+      INITIAL_MASTER: ${REDIS_INITIAL_MASTER}      # rỗng ở máy 1 (master ban đầu)
+    volumes: ["../redis:/scripts:ro", "redis:/data"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      retries: 20
+
+  sentinel:
+    <<: *app
+    image: redis:7-alpine
+    container_name: cds-may${NODE}-sentinel
+    command: ["sh", "/scripts/start-sentinel.sh"]
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      ANNOUNCE_HOST: ${SELF_IP}
+      INITIAL_MASTER: ${M1}
+    volumes: ["../redis:/scripts:ro", "sentinel:/data"]
+
+  # ---------- RabbitMQ ----------
+  rabbitmq:
+    <<: *app
+    image: rabbitmq:3-management-alpine
+    container_name: cds-may${NODE}-rabbitmq
+    environment:
+      RABBITMQ_NODENAME: rabbit@may${NODE}
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD}
+      RABBITMQ_ERLANG_COOKIE: ${RABBITMQ_ERLANG_COOKIE:?Thiếu ../.env}
+      RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS: "+sbwt none +sbwtdcpu none +sbwtdio none -kernel net_ticktime 20"
+      # net_ticktime 20 (mặc định 60): khi bị CẮT MẠNG không có gói "đóng kết nối" nào, Erlang chỉ biết nút
+      # kia chết sau ~net_ticktime. Đo ở D10: leader queue mất 63 giây mới chuyển. Hạ xuống 20 giây.
+      RABBITMQ_CTL_ERL_ARGS: "-kernel net_ticktime 20"
+    volumes:
+      - ../rabbitmq/cluster-may.conf:/etc/rabbitmq/conf.d/20-cluster.conf:ro
+      - mq:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      retries: 30
+
+  # ---------- Ứng dụng ----------
+  booking:
+    <<: *app
+    build: ../booking-service
+    image: cds/booking:4
+    container_name: cds-may${NODE}-booking
+    stop_grace_period: 15s
+    environment:
+      <<: *redis-env
+      PORT: "3000"
+      SERVER_NAME: booking-may${NODE}
+      SELF_IP: ${SELF_IP}
+      PATRONI_URLS: http://${M1}:8008,http://${M2}:8008,http://${M3}:8008
+      PATRONI_SELF: http://${SELF_IP}:8008
+      DB_USER: ${POSTGRES_USER}
+      DB_PASSWORD: ${POSTGRES_PASSWORD}
+      DB_NAME: ${POSTGRES_DB:-cinema}
+      AMQP_URLS: amqp://${RABBITMQ_USER}:${RABBITMQ_PASSWORD}@${M1}:5672,amqp://${RABBITMQ_USER}:${RABBITMQ_PASSWORD}@${M2}:5672,amqp://${RABBITMQ_USER}:${RABBITMQ_PASSWORD}@${M3}:5672
+      RABBITMQ_MGMT_USER: ${RABBITMQ_USER}
+      RABBITMQ_MGMT_PASSWORD: ${RABBITMQ_PASSWORD}
+      INFRA_NAMES: ${M1}=may1,${M2}=may2,${M3}=may3
+      GATEWAY_URL: http://${GW_IP}:4000
+      JWT_SECRET: ${JWT_SECRET}
+      QR_SECRET: ${QR_SECRET}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@cinema.local}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD}
+      SEED_DEMO_USERS: ${SEED_DEMO_USERS:-1}
+      HOLD_TTL_SECONDS: "300"
+      ALLOW_CHAOS: ${ALLOW_CHAOS:-0}
+      RATE_LIMIT_HOLDS_PER_SEC: ${RATE_LIMIT_HOLDS_PER_SEC:-10}
+      RATE_LIMIT_BOOKINGS_PER_SEC: ${RATE_LIMIT_BOOKINGS_PER_SEC:-5}
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3000/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+      start_period: 120s
+
+  worker:
+    <<: *app
+    build: ../payment-worker
+    image: cds/payment-worker:4
+    container_name: cds-may${NODE}-worker
+    environment:
+      <<: *redis-env
+      WORKER_NAME: worker-may${NODE}
+      SELF_IP: ${SELF_IP}
+      PATRONI_URLS: http://${M1}:8008,http://${M2}:8008,http://${M3}:8008
+      PATRONI_SELF: http://${SELF_IP}:8008
+      DB_USER: ${POSTGRES_USER}
+      DB_PASSWORD: ${POSTGRES_PASSWORD}
+      DB_NAME: ${POSTGRES_DB:-cinema}
+      AMQP_URLS: amqp://${RABBITMQ_USER}:${RABBITMQ_PASSWORD}@${M1}:5672,amqp://${RABBITMQ_USER}:${RABBITMQ_PASSWORD}@${M2}:5672,amqp://${RABBITMQ_USER}:${RABBITMQ_PASSWORD}@${M3}:5672
+      GATEWAY_URL: http://${GW_IP}:4000
+      GATEWAY_TIMEOUT_MS: "5000"
+
+  listener:
+    <<: *app
+    build: ../expiry-listener
+    image: cds/expiry-listener:4
+    container_name: cds-may${NODE}-listener
+    environment:
+      <<: *redis-env
+      LISTENER_NAME: listener-may${NODE}
+
+  nginx:
+    <<: *app
+    image: nginx:alpine
+    container_name: cds-may${NODE}-nginx
+    environment:
+      M1: ${M1}
+      M2: ${M2}
+      M3: ${M3}
+      NODE_NAME: may${NODE}
+    volumes:
+      - ../nginx/cluster.conf.template:/etc/nginx/templates/default.conf.template:ro
+      - ../frontend:/usr/share/nginx/html:ro
+
+networks:
+  cds-cluster:
+    external: true        # tạo bởi compose.ngoai.yml (giả lập "mạng Tailscale" 172.29.0.0/16)
+
+volumes:
+  etcd:
+  pgdata:
+  redis:
+  sentinel:
+  mq:

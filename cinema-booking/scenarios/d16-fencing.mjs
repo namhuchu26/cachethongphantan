@@ -14,9 +14,9 @@
 //   BẬT fencing: Worker GHIM khóa trước khi trừ tiền → ghế đang là của Bình → đơn An FAILED
 //                ngay, KHÔNG bị trừ tiền; Bình thanh toán → PAID.
 import assert from 'node:assert/strict';
-import { api, ok, login, register, makeShowtime, hold, pay, waitBooking, docker, waitFor, ADMIN, sleep } from '../tests/lib.mjs';
+import { api, ok, login, register, makeShowtime, hold, pay, waitBooking, docker, waitFor, topology, ADMIN, sleep } from '../tests/lib.mjs';
 
-const WORKERS = ['payment-worker-1', 'payment-worker-2'];
+let WORKERS = [];
 const say = (...a) => console.log('  ', ...a);
 
 async function charged(admin, bookingId) {
@@ -75,6 +75,7 @@ async function round(admin, fencing) {
 }
 
 const admin = await login(ADMIN);
+WORKERS = (await topology(admin)).workers;
 const before = ok(await api('/admin/stats', { token: admin })).settings;
 ok(await api('/admin/gateway', { method: 'PUT', token: admin, body: { mode: 'success', delayMs: 200 } }));
 ok(await api('/admin/hold-ttl', { method: 'PUT', token: admin, body: { seconds: 10 } }));

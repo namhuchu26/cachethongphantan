@@ -89,7 +89,9 @@ x-rabbit: &rabbit
     RABBITMQ_ERLANG_COOKIE: ${RABBITMQ_ERLANG_COOKIE:?Thiếu .env}   # 3 nút phải cùng cookie mới ghép cụm được
     # Tắt "chờ bận" (busy-wait) của bộ lập lịch Erlang: mặc định nó quay vòng chiếm CPU ngay cả khi rảnh
     # (đo được 30–85% CPU mỗi nút lúc không có tải), cướp CPU của Redis/Booking khi chạy chung một máy.
-    RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS: "+sbwt none +sbwtdcpu none +sbwtdio none"
+    RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS: "+sbwt none +sbwtdcpu none +sbwtdio none -kernel net_ticktime 20"
+    # net_ticktime 20 (mặc định 60): phát hiện nút mất mạng sau ~20 giây thay vì ~60 giây (đo ở D10, bản cụm)
+    RABBITMQ_CTL_ERL_ARGS: "-kernel net_ticktime 20"
   healthcheck:
     test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
     interval: 5s

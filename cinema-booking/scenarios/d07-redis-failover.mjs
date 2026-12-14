@@ -12,15 +12,16 @@
 //
 // Chạy hai lần liên tiếp sẽ thấy failover qua lại (redis-1 → redis-2 → …).
 import assert from 'node:assert/strict';
-import { api, ok, login, register, makeShowtime, hold, pay, docker, waitFor, waitBooking, sql, restartCount, ADMIN, sleep } from '../tests/lib.mjs';
+import { api, ok, login, register, makeShowtime, hold, pay, docker, waitFor, waitBooking, sql, restartCount, topology, ADMIN, sleep } from '../tests/lib.mjs';
 
 const say = (...a) => console.log('  ', ...a);
 const admin = await login(ADMIN);
 const stats = async () => ok(await api('/admin/stats', { token: admin }));
-const BOOKING = ['booking-1', 'booking-2', 'booking-3'];
+const topo = await topology(admin);
+const BOOKING = topo.bookings;
 
 const { value: master } = await waitFor(async () => (await stats()).infra?.redis?.master, { what: 'Sentinel báo master' });
-const container = `cds-${master}`;
+const container = topo.redisContainer(master);
 say(`Redis master hiện tại: ${master}`);
 const restartsBefore = BOOKING.map(restartCount);
 ok(await api('/admin/gateway', { method: 'PUT', token: admin, body: { mode: 'success', delayMs: 100 } }));
@@ -97,7 +98,7 @@ ok(await api('/admin/hold-ttl', { method: 'PUT', token: admin, body: { seconds: 
 const since = new Date().toISOString();
 const free2 = (await api(`/showtimes/${st.id}/seats`, { token: buyer.token })).data.seats.find((s) => s.status === 'free');
 ok(await hold(buyer.token, st.id, [free2.id]), 201);
-const { ms: expMs } = await waitFor(() => ['expiry-listener-1', 'expiry-listener-2'].some((l) =>
+const { ms: expMs } = await waitFor(() => topo.listeners.some((l) =>
   docker('logs', '--since', since, l).includes(`[expired] suất ${st.id}`)), { timeoutMs: 25000, what: 'sự kiện hết hạn trên master mới' });
 say(`Expiry Listener nhận sự kiện hết hạn trên master mới (sau ${(expMs / 1000).toFixed(0)} giây chờ ghế hết hạn)`);
 await api('/admin/hold-ttl', { method: 'PUT', token: admin, body: { seconds: ttlBefore } });

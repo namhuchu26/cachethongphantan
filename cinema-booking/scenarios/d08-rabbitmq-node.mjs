@@ -10,12 +10,13 @@
 // 4. Bật lại 2 nút → relay gửi các job còn trong outbox. Bật Worker → cả 6 đơn PAID, không mất đơn nào.
 // Kiểm tra thêm: Booking Server không bị Docker khởi động lại (tự nối sang nút khác).
 import assert from 'node:assert/strict';
-import { api, ok, login, register, makeShowtime, hold, pay, docker, waitFor, waitBooking, restartCount, ADMIN, sleep } from '../tests/lib.mjs';
+import { api, ok, login, register, makeShowtime, hold, pay, docker, waitFor, waitBooking, restartCount, topology, ADMIN, sleep } from '../tests/lib.mjs';
 
 const say = (...a) => console.log('  ', ...a);
-const WORKERS = ['payment-worker-1', 'payment-worker-2'];
-const BOOKING = ['booking-1', 'booking-2', 'booking-3'];
 const admin = await login(ADMIN);
+const topo = await topology(admin);
+const WORKERS = topo.workers;
+const BOOKING = topo.bookings;
 const stats = async () => ok(await api('/admin/stats', { token: admin }));
 const rabbit = async () => (await stats()).infra?.rabbitmq;
 
@@ -47,9 +48,9 @@ try {
   say('đặt 3 vé → queue payments có 3 tin');
 
   const leader = r0.payments.leader;
-  docker('stop', `cds-${leader}`);
-  stopped.push(`cds-${leader}`);
-  say(`docker stop cds-${leader} (leader của queue)`);
+  docker('stop', topo.rabbitContainer(leader));
+  stopped.push(topo.rabbitContainer(leader));
+  say(`docker stop ${topo.rabbitContainer(leader)} (leader của queue)`);
   const { value: r1, ms } = await waitFor(async () => {
     const r = await rabbit();
     // Ngay sau khi đổi leader, Management API chưa có số tin (undefined) → chờ có số liệu
@@ -64,9 +65,9 @@ try {
 
   // Nâng cao: mất đa số
   const second = r1.nodes.find((n) => n.running && n.name !== r1.payments.leader)?.name || r1.payments.leader;
-  docker('stop', `cds-${second}`);
-  stopped.push(`cds-${second}`);
-  say(`docker stop cds-${second} → chỉ còn 1/3 nút, MẤT ĐA SỐ`);
+  docker('stop', topo.rabbitContainer(second));
+  stopped.push(topo.rabbitContainer(second));
+  say(`docker stop ${topo.rabbitContainer(second)} → chỉ còn 1/3 nút, MẤT ĐA SỐ`);
   await sleep(3000);
   const ms6 = await book(5);
   const { value: s6 } = await waitFor(async () => { const s = await stats(); return s.outbox.unpublished >= 1 ? s : null; },

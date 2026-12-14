@@ -35,7 +35,8 @@ function redisArgs() {
     name: process.env.REDIS_MASTER_NAME || 'mymaster',
     password: process.env.REDIS_PASSWORD,
     failoverDetector: true,
-    reconnectOnError: (err) => (err.message.startsWith('READONLY') ? 2 : false),
+    reconnectOnError: (err) => (/^(READONLY|NOREPLICAS)/.test(err.message) ? 2 : false),
+    retryStrategy: (times) => Math.min(times * 200, 1000),
   }];
 }
 const LEASE_MS = Number(process.env.LEADER_LEASE_MS || 10000);

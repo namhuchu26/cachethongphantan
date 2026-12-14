@@ -4,7 +4,7 @@ const net = require('net');
 const express = require('express');
 const config = require('./config');
 const { redis, closeRedis } = require('./infra/redis');
-const { pool } = require('./infra/db');
+const { pool, closeDb } = require('./infra/db');
 const { connectMq, mqHealthy, closeMq } = require('./infra/mq');
 const { initRealtime, closeRealtime } = require('./realtime/socket');
 const { startHeartbeat } = require('./services/adminService');
@@ -16,7 +16,14 @@ const routes = require('./routes');
 let shuttingDown = false;
 
 async function main() {
-  await pool.query('SELECT 1');
+  // Bản cụm: lúc cả cụm mới khởi động, Patroni có thể chưa bầu xong bản chính → chờ tối đa ~2 phút
+  for (let i = 1; ; i++) {
+    try { await pool.query('SELECT 1'); break; } catch (err) {
+      if (i >= 40) throw err;
+      console.log(`[${config.serverName}] chưa kết nối được PostgreSQL (lần ${i}): ${err.message}`);
+      await new Promise((r) => setTimeout(r, 3000));
+    }
+  }
   await connectMq();
   await bootstrapUsers();
   await startCatalogListener();
@@ -58,7 +65,9 @@ async function main() {
     if (err.type === 'entity.too.large') err = Object.assign(new Error('Dữ liệu gửi lên quá lớn'), { status: 413 });
     if (err.type === 'entity.parse.failed') err = Object.assign(new Error('JSON không hợp lệ'), { status: 400 });
     // Giai đoạn 3: Redis đang failover (master chết, Sentinel đang bầu master mới – vài giây)
-    if (!err.status && /MaxRetriesPerRequest|Connection is closed|READONLY|ECONNREFUSED|ETIMEDOUT|All sentinels are unreachable|NOREPLICAS/.test(`${err.name} ${err.message}`)) {
+    // Giai đoạn 4: PostgreSQL đang bầu bản chính mới (Patroni, ~30 giây) hoặc vừa mất kết nối tới bản chính
+    if (!err.status && (/MaxRetriesPerRequest|Connection is closed|READONLY|ECONNREFUSED|ETIMEDOUT|EHOSTUNREACH|All sentinels are unreachable|NOREPLICAS|Connection terminated|Query read timeout|timeout exceeded when trying to connect|read-only transaction|bản chính PostgreSQL/.test(`${err.name} ${err.message}`)
+        || ['NO_PRIMARY', '25006', '57P01', '57P02', '57P03'].includes(err.code))) {
       console.error(`[${config.serverName}] lỗi hạ tầng tạm thời:`, err.message);
       err = Object.assign(new Error('Hệ thống đang chuyển đổi máy chủ dữ liệu, vui lòng thử lại sau vài giây'), { status: 503 });
     }
@@ -101,7 +110,7 @@ async function main() {
     await new Promise((resolve) => net.Server.prototype.close.call(server, resolve));
     console.log(`[${config.serverName}] mọi kết nối đã đóng sau ${Date.now() - t0} ms`);
     await closeMq();
-    await pool.end().catch(() => {});
+    await closeDb().catch(() => {});
     await closeRedis();
     console.log(`[${config.serverName}] đã tắt`);
     process.exit(0);
