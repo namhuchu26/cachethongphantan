@@ -95,7 +95,7 @@ Các điểm dưới đây khác thiết kế ban đầu. **Tài liệu đề t�
 
 ### Việc còn lại
 
-- [ ] Push nhánh `hoan-thien-san-pham` lên GitHub (CI chưa chạy lần nào; CI chỉ kiểm bản một máy)
+- [x] Push nhánh `hoan-thien-san-pham` lên GitHub – CI xanh (CI chỉ kiểm bản một máy)
 - [ ] Xuất 3 ảnh `docs/*.png` và vẽ lại sơ đồ kiến trúc theo bản cụm
 - [ ] Cập nhật tài liệu đề tài (`detai.md` / `detai.docx`) và kế hoạch trên Claude Docs cho khớp thực tế
 - [ ] Báo cáo cuối kỳ, slide, tập demo, quay video dự phòng
@@ -127,6 +127,13 @@ Chép `.env` giống hệt sang 2 máy (USB / Taildrop, không commit).
 ---
 
 ## Nhật ký
+
+### 15/12/2026 (lần 17) – Push lên GitHub, sửa cho CI xanh
+- Push nhánh `hoan-thien-san-pham`. CI hỏng lần lượt vì: (1) YAML sai cú pháp (tên bước / lệnh chứa `: ` không đặt trong ngoặc kép); (2) **lỗi thật của sản phẩm**: báo cáo doanh thu lấy "hôm nay" theo giờ UTC nhưng gom doanh thu theo giờ Việt Nam → từ 00:00 tới 07:00 sáng giờ Việt Nam báo cáo mặc định bỏ sót toàn bộ doanh thu hôm nay (CI chạy lúc 01:07 sáng nên lộ ra). Sửa `reportService.js` tính ngày theo `Asia/Ho_Chi_Minh`.
+- CI: mọi bước test chạy qua `scripts/ci-step.mjs` – hỏng thì ghi đoạn log cuối thành annotation GitHub (đọc được không cần đăng nhập). Lần hỏng đầu ở bước kịch bản không còn log để biết nguyên nhân; các lần sau đạt.
+- Kết quả: CI xanh cả 8 bước (dựng 19 container, unit, tích hợp, tải D2, kịch bản D7/D8/D16–D18).
+- Trên máy: các script `.sh` / `.conf` trong thư mục làm việc từng bị đổi sang CRLF → Sentinel và Redis không khởi động được (`set: illegal option -`). Khôi phục bằng `git checkout -- .` (không có khác biệt nội dung, chỉ khác xuống dòng); `.gitattributes` đã giữ LF trong git.
+- Lưu ý: repo GitHub đang công khai và có `docs/Distributed_Systems_4.pdf` (giáo trình, có thể có bản quyền) – nên chuyển repo sang riêng tư hoặc gỡ file.
 
 ### 14/12/2026 (lần 16) – Đánh giá hiện trạng, chuẩn bị giai đoạn 5 (chưa sửa mã)
 - **Đánh giá nếu dừng ở một máy:** đủ cho đồ án môn học. Cơ chế phân tán chạy thật, nhưng 3 "máy" chung phần cứng và đồng hồ, không có độ trễ mạng, NAT hay tường lửa → khi bảo vệ nói "thiết kế cho 3 máy, kiểm chứng trên cụm giả lập".
