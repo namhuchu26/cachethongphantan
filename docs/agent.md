@@ -49,7 +49,7 @@ Kiểm thử (cả hai bản): 16 unit + 21 tích hợp + kịch bản chịu l�
 
 Còn lại ngoài kế hoạch kỹ thuật: báo cáo cuối kỳ, slide, tập demo, xuất 3 ảnh sơ đồ.
 
-## 4. Kết quả kiểm thử đã đo (máy hiện tại, 03/11/2026)
+## 4. Kết quả kiểm thử đã đo (bản cũ 03/11/2026 – số liệu mới nhất nằm ở nhật ký lần 13–15)
 
 | Kịch bản | Kết quả |
 | --- | --- |
@@ -89,17 +89,52 @@ Các điểm dưới đây khác thiết kế ban đầu. **Tài liệu đề t�
 
 ## 7. Cách tiếp tục lần sau
 
-1. Mở Docker Desktop (nằm ở `C:\Users\Admin\AppData\Local\Programs\DockerDesktop\Docker Desktop.exe`).
-2. `cd D:\phantan\demo\cinema-booking` → `docker compose up -d` → mở http://localhost:8080.
-3. Đọc `cinema-booking/README.md` mục "Kịch bản demo".
-4. Việc tiếp theo nên làm: báo cáo + slide (xem mục 3).
+1. Mở Docker Desktop, `cd D:\phantan\demo\cinema-booking`.
+2. Bản một máy: `docker compose up -d --wait` → http://localhost:8080. Bản cụm: `docker compose stop` rồi `node cluster/cum.mjs up` → http://localhost:8081.
+3. Kịch bản demo: `cinema-booking/README.md`.
+
+### Việc còn lại
+
+- [ ] Push nhánh `hoan-thien-san-pham` lên GitHub (CI chưa chạy lần nào; CI chỉ kiểm bản một máy)
+- [ ] Xuất 3 ảnh `docs/*.png` và vẽ lại sơ đồ kiến trúc theo bản cụm
+- [ ] Cập nhật tài liệu đề tài (`detai.md` / `detai.docx`) và kế hoạch trên Claude Docs cho khớp thực tế
+- [ ] Báo cáo cuối kỳ, slide, tập demo, quay video dự phòng
+- [ ] Đổi mật khẩu admin trong `.env` (đang là `admin123`)
+- [ ] Giai đoạn 5 (xem dưới)
+
+### Giai đoạn 5 – lên 3 máy thật (chưa bắt đầu)
+
+**Người dùng chuẩn bị:** 2 máy Windows của mình (KHÔNG dùng thiết bị đang có sẵn trong tailnet); trên cả 3 máy: Docker Desktop (WSL2) cùng phiên bản, Git, Node.js, Tailscale cùng tài khoản; gửi IP Tailscale + RAM/CPU. PowerShell quyền admin:
+
+```powershell
+New-NetFirewallRule -DisplayName "CinemaDS cluster" -Direction Inbound -Protocol TCP -LocalPort 8080,3000,5432,5672,6379,26379,4369,25672,15672,15692,2379,2380,8008,9101,9102 -RemoteAddress 100.64.0.0/10 -Action Allow
+powercfg /change standby-timeout-ac 0
+w32tm /resync
+```
+
+Chép `.env` giống hệt sang 2 máy (USB / Taildrop, không commit).
+
+**Phải sửa trong mã** (chỉ đổi `mayN.env` là CHƯA đủ):
+- `compose.cluster.yml` gán `ipv4_address: ${SELF_IP}` trên mạng Docker chung một máy – không làm được với IP Tailscale. Cần file compose cho máy thật: bỏ mạng ảo, publish đủ cổng ra Windows.
+- Chọn máy chạy cổng thanh toán + giám sát; đổi IP ghi cứng trong `monitoring/prometheus.yml` và datasource Grafana.
+- Kịch bản `scenarios/` và `cum.mjs` điều khiển cả 3 "máy" bằng Docker tại chỗ → phải sửa.
+- Cập nhật README.
+
+**Thứ tự:** (1) thử kết nối, gồm việc container gọi được IP Tailscale của chính máy nó; (2) etcd → PostgreSQL → Redis + Sentinel → RabbitMQ; (3) Booking, Nginx, Worker, Listener, giám sát; (4) demo với `tailscale down`, đo lại.
+
+**Rủi ro:** NAT của Docker Desktop (nhất là RabbitMQ), chưa thử. Dự phòng: VM Ubuntu trên mỗi máy (~4 GB RAM/VM). Giữ bản giả lập để bảo vệ nếu máy thật trục trặc.
 
 ---
 
 ## Nhật ký
 
+### 14/12/2026 (lần 16) – Đánh giá hiện trạng, chuẩn bị giai đoạn 5 (chưa sửa mã)
+- **Đánh giá nếu dừng ở một máy:** đủ cho đồ án môn học. Cơ chế phân tán chạy thật, nhưng 3 "máy" chung phần cứng và đồng hồ, không có độ trễ mạng, NAT hay tường lửa → khi bảo vệ nói "thiết kế cho 3 máy, kiểm chứng trên cụm giả lập".
+- **Chưa đạt mức sản phẩm thật:** thanh toán giả lập; chưa có HTTPS (camera soát vé chỉ chạy qua localhost); mật khẩu admin và tài khoản demo mặc định; chưa sao lưu database; chưa gửi email / quên mật khẩu; chưa thử tải kéo dài.
+- **Đính chính:** giai đoạn 5 cần sửa compose, giám sát và kịch bản, không chỉ file env (chi tiết ở mục 7).
+
 ### 14/12/2026 (lần 15) – Làm xong giai đoạn 4 (cụm giả lập 3 máy + Patroni + giám sát)
-- **Cụm giả lập** (`cluster/`): một `compose.cluster.yml` cho cả 3 máy + `may1/2/3.env`; mỗi "máy" là một network namespace (container `cds-mayN`, `network_mode: service:may`) có MỘT IP 172.29.0.1N, mỗi thành phần một cổng – giống máy thật có một IP Tailscale, nên giai đoạn 5 chỉ đổi file env. `cluster/cum.mjs`: up, status, may-chet/may-song, **mat-mang/noi-mang** (`docker network disconnect` = tailscale down), stop, down. Phần "ngoài cụm" (`compose.ngoai.yml`): cổng thanh toán + giám sát. Bản một máy giữ nguyên làm dự phòng; hai bản không chạy cùng lúc (4 CPU).
+- **Cụm giả lập** (`cluster/`): một `compose.cluster.yml` cho cả 3 máy + `may1/2/3.env`; mỗi "máy" là một network namespace (container `cds-mayN`, `network_mode: service:may`) có MỘT IP 172.29.0.1N, mỗi thành phần một cổng – giống máy thật có một IP Tailscale, nên địa chỉ lấy từ file env (đính chính ở lần 16: giai đoạn 5 còn phải sửa compose). `cluster/cum.mjs`: up, status, may-chet/may-song, **mat-mang/noi-mang** (`docker network disconnect` = tailscale down), stop, down. Phần "ngoài cụm" (`compose.ngoai.yml`): cổng thanh toán + giám sát. Bản một máy giữ nguyên làm dự phòng; hai bản không chạy cùng lúc (4 CPU).
 - **Hạng mục 8c – Patroni + etcd** (`postgres-patroni/`): PostgreSQL 16 + Patroni 4 (pip), etcd 3.5 × 3; ttl 30, loop_wait 10, `synchronous_mode`, pg_rewind, `wal_sender_timeout 10s`; schema + seed chạy qua post_bootstrap. Ứng dụng (`infra/db.js`, bản sao trong worker) hỏi Patroni `/cluster`, **xác nhận bằng `/primary`** trên chính nút đó, đổi pool khi bản chính đổi; đọc danh mục/báo cáo từ bản phụ tại chỗ (`readPool`).
 - **Lỗi chỉ lộ ra khi cắt mạng thật (D10, D11) – đã sửa:**
   1. Worker trên máy vừa nối mạng lại đọc đơn từ **bản chính cũ đã hạ cấp** (Patroni tại chỗ còn báo "leader là tôi"), thấy "không tồn tại", ACK bỏ job → đơn kẹt PENDING. Sửa: xác nhận `/primary`; worker kiểm tra đơn bằng `SELECT … FOR UPDATE` (bị từ chối trên bản chỉ đọc); không thấy đơn = lỗi tạm thời, không bỏ job.

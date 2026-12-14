@@ -49,8 +49,8 @@ node cluster/cum.mjs stop                # dừng cả cụm (giữ dữ liệu)
 ```
 
 Mỗi "máy" giả lập là một network namespace có **một địa chỉ** (172.29.0.11/12/13), mỗi thành phần một cổng – giống
-một máy Windows có một IP Tailscale. Lên 3 máy thật (giai đoạn 5) chỉ cần sửa `cluster/mayN.env` thành IP Tailscale và
-chạy trên mỗi máy: `docker compose -p cds-mayN --env-file ../.env --env-file mayN.env -f compose.cluster.yml up -d`.
+một máy Windows có một IP Tailscale. Chạy trên 3 máy thật (giai đoạn 5) **chưa làm được ngay**: file compose này đặt 3 máy
+chung một mạng Docker tại chỗ; các việc phải sửa ghi ở `../docs/agent.md` mục 7.
 
 | Địa chỉ (bản cụm) | Nội dung |
 | --- | --- |
