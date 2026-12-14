@@ -1,79 +1,192 @@
-// Thanh toán: kiểm tra lượt giữ, tạo đơn PENDING, gửi job vào RabbitMQ (bất đồng bộ).
-const { pool } = require('../infra/db');
-const { publishPayment } = require('../infra/mq');
+// Thanh toán, Vé của tôi (F2), hủy vé (F5).
+const { pool, tx } = require('../infra/db');
+const { publishPayment, publishRefund } = require('../infra/mq');
 const config = require('../config');
 const { HttpError } = require('../errors');
-const { getShowtime, seatLabel, seatPrice, seatLock } = require('./catalogService');
-const { getHold, markPaying } = require('./holdService');
+const { getShowtime, seatLabel, seatPrice, seatLock, assertBookable } = require('./catalogService');
+const { getHold, dropHold } = require('./holdService');
+const { qrText, qrSvg } = require('./ticketService');
 
 function toDto(b, tickets = []) {
   return {
     id: b.id, status: b.status, showtimeId: b.showtime_id, seatIds: b.seat_ids,
     total: b.total, code: b.code, error: b.error, servedBy: b.served_by,
-    createdAt: b.created_at, tickets,
+    createdAt: b.created_at, paidAt: b.paid_at, cancelledAt: b.cancelled_at, cancelReason: b.cancel_reason, tickets,
   };
 }
+
+const posterUrl = (r) => (r.has_poster ? `/api/movies/${r.movie_id}/poster?v=${r.poster_version}` : null);
 
 async function findByIdempotencyKey(key) {
   const { rows } = await pool.query('SELECT * FROM bookings WHERE idempotency_key = $1', [key]);
   return rows[0] || null;
 }
 
-async function createBooking(userId, holdToken, idempotencyKey) {
-  if (!idempotencyKey) throw new HttpError(400, 'Thiếu header Idempotency-Key');
+async function createBooking(user, holdToken, idempotencyKey) {
+  if (!idempotencyKey || String(idempotencyKey).length > 100) throw new HttpError(400, 'Thiếu header Idempotency-Key');
   if (!holdToken) throw new HttpError(400, 'Thiếu holdToken');
 
   // IDEMPOTENCY: gửi lại cùng một key → trả lại đúng đơn cũ, không tạo đơn mới
   const existing = await findByIdempotencyKey(idempotencyKey);
   if (existing) {
-    if (existing.user_id !== userId) throw new HttpError(409, 'Idempotency-Key đã được dùng');
+    if (existing.user_id !== user.id) throw new HttpError(409, 'Idempotency-Key đã được dùng');
     return { booking: toDto(existing), duplicate: true };
   }
 
   const hold = await getHold(holdToken);
   if (!hold) throw new HttpError(409, 'Hết thời gian giữ ghế, vui lòng chọn lại');
-  if (hold.userId !== userId) throw new HttpError(403, 'Không phải ghế bạn đang giữ');
+  if (hold.userId !== user.id) throw new HttpError(403, 'Không phải ghế bạn đang giữ');
+  const st = await getShowtime(hold.showtimeId);
+  assertBookable(st);                                                    // S3
+
+  // Đóng băng lượt giữ: từ giờ không thêm/bớt ghế được; danh sách ghế đọc trong cùng lệnh (S1)
+  const frozen = await seatLock.holdFreeze({ token: holdToken, userId: user.id, idemKey: idempotencyKey });
+  if (frozen.code === -1) throw new HttpError(409, 'Hết thời gian giữ ghế, vui lòng chọn lại');
+  if (frozen.code === -2) throw new HttpError(409, 'Lượt giữ này đang được thanh toán');
+  if (frozen.code !== 0 || frozen.seatIds.length === 0) throw new HttpError(409, 'Lượt giữ ghế không hợp lệ');
+  const seatIds = frozen.seatIds;
 
   // Ghế vẫn thuộc về mình? Nếu đúng thì gia hạn để không hết hạn khi Worker đang xử lý.
   const stillMine = await seatLock.verifyAndExtend(
-    hold.showtimeId, hold.seatIds, `${userId}:${holdToken}`, config.paymentExtendSeconds);
+    hold.showtimeId, seatIds, `${user.id}:${holdToken}`, config.paymentExtendSeconds);
   if (!stillMine) throw new HttpError(409, 'Hết thời gian giữ ghế, vui lòng chọn lại');
 
-  const st = await getShowtime(hold.showtimeId);
-  const total = hold.seatIds.reduce((sum, id) => sum + seatPrice(st, st.seatById.get(id)), 0);
-
+  const total = seatIds.reduce((sum, id) => sum + seatPrice(st, st.seatById.get(id)), 0);
   const ins = await pool.query(
     `INSERT INTO bookings (user_id, showtime_id, seat_ids, hold_token, total, idempotency_key, served_by)
      VALUES ($1, $2, $3, $4, $5, $6, $7)
      ON CONFLICT (idempotency_key) DO NOTHING RETURNING *`,
-    [userId, hold.showtimeId, hold.seatIds, holdToken, total, idempotencyKey, config.serverName]);
+    [user.id, hold.showtimeId, seatIds, holdToken, total, idempotencyKey, config.serverName]);
   if (ins.rowCount === 0) {
     // Hai request cùng key đến gần như đồng thời: request kia đã tạo đơn trước
     return { booking: toDto(await findByIdempotencyKey(idempotencyKey)), duplicate: true };
   }
   const booking = ins.rows[0];
-  await markPaying(holdToken); // từ giờ không thêm/bớt ghế trong lượt giữ này được nữa
 
   try {
     await publishPayment({
-      bookingId: booking.id, userId, showtimeId: hold.showtimeId, seatIds: hold.seatIds, holdToken,
+      bookingId: booking.id, userId: user.id, showtimeId: hold.showtimeId, seatIds, holdToken,
     });
   } catch (err) {
-    await pool.query(`UPDATE bookings SET status = 'FAILED', error = $2 WHERE id = $1`,
+    await pool.query(`UPDATE bookings SET status = 'FAILED', error = $2, updated_at = now() WHERE id = $1`,
       [booking.id, 'Không gửi được vào hàng đợi']);
+    await dropHold({ ...hold, seatIds }).catch(() => {});
     throw new HttpError(503, 'Hệ thống thanh toán đang bận, thử lại sau');
   }
   return { booking: toDto(booking), duplicate: false };
 }
 
-async function getBooking(userId, bookingId) {
-  const { rows } = await pool.query('SELECT * FROM bookings WHERE id = $1', [bookingId]);
+/** Thông tin đơn kèm phim, suất, ghế; withQr = kèm mã QR cho từng vé còn hiệu lực */
+async function loadBooking(bookingId, { withQr = false } = {}) {
+  const { rows } = await pool.query(
+    `SELECT b.*, u.email, u.full_name, s.start_at, s.end_at, s.status AS showtime_status,
+            r.name AS room, m.title, m.id AS movie_id, m.genre, m.poster_version, (m.poster IS NOT NULL) AS has_poster
+       FROM bookings b JOIN users u ON u.id = b.user_id JOIN showtimes s ON s.id = b.showtime_id
+       JOIN rooms r ON r.id = s.room_id JOIN movies m ON m.id = s.movie_id
+      WHERE b.id = $1`, [bookingId]);
   const b = rows[0];
-  if (!b || b.user_id !== userId) throw new HttpError(404, 'Không tìm thấy đơn');
+  if (!b) return null;
   const st = await getShowtime(b.showtime_id);
-  const tickets = (await pool.query('SELECT seat_id FROM tickets WHERE booking_id = $1', [b.id])).rows
-    .map((t) => seatLabel(st.seatById.get(t.seat_id)));
-  return { ...toDto(b, tickets), movie: st.title, startAt: st.start_at, room: st.room_name };
+  const { rows: trows } = await pool.query(
+    `SELECT t.id, t.seat_id, t.price, t.status, t.checked_in_at FROM tickets t
+      WHERE t.booking_id = $1 ORDER BY t.seat_id`, [b.id]);
+  const tickets = await Promise.all(trows.map(async (t) => {
+    const valid = t.status === 'VALID' && b.status === 'PAID';
+    return {
+      id: t.id, seat: seatLabel(st.seatById.get(t.seat_id)), price: t.price, status: t.status,
+      checkedInAt: t.checked_in_at,
+      qr: withQr && valid ? await qrSvg(qrText(t.id)) : undefined,
+      qrText: withQr && valid ? qrText(t.id) : undefined,
+    };
+  }));
+  const cancelDeadline = new Date(new Date(b.start_at).getTime() - config.cancelBeforeHours * 3600000);
+  return {
+    ...toDto(b, tickets),
+    seats: b.seat_ids.map((id) => seatLabel(st.seatById.get(id))),
+    movie: b.title, movieId: b.movie_id, genre: b.genre, posterUrl: posterUrl(b), startAt: b.start_at, endAt: b.end_at, room: b.room,
+    showtimeStatus: b.showtime_status, userId: b.user_id, customer: { email: b.email, fullName: b.full_name },
+    cancelDeadline,
+    canCancel: b.status === 'PAID' && Date.now() <= cancelDeadline.getTime()
+      && !tickets.some((t) => t.checkedInAt),
+  };
 }
 
-module.exports = { createBooking, getBooking };
+/** Dùng cho trang chọn ghế: theo dõi trạng thái đơn vừa đặt */
+async function getBooking(user, bookingId) {
+  const b = await loadBooking(bookingId);
+  if (!b || (b.userId !== user.id && user.role !== 'admin')) throw new HttpError(404, 'Không tìm thấy đơn');
+  return { ...b, tickets: b.tickets.map((t) => t.seat) };
+}
+
+// ---------- F2: Vé của tôi ----------
+const SCOPES = {
+  upcoming: `b.status IN ('PENDING','PAID','CANCELLING','REFUND_FAILED') AND s.end_at >= now()`,
+  past: `b.status = 'PAID' AND s.end_at < now()`,
+  cancelled: `b.status IN ('CANCELLED','FAILED')`,
+};
+
+async function listMyBookings(user, { scope = 'upcoming', page = 1, pageSize = 20 }) {
+  const where = SCOPES[scope] || SCOPES.upcoming;
+  const order = scope === 'upcoming' ? 's.start_at ASC' : 'b.created_at DESC';
+  const { rows } = await pool.query(
+    `SELECT b.id, b.status, b.total, b.code, b.seat_ids, b.created_at, b.error, b.showtime_id,
+            s.start_at, r.name AS room, m.title, m.id AS movie_id, m.genre, m.poster_version, (m.poster IS NOT NULL) AS has_poster, count(*) OVER()::int AS total_count
+       FROM bookings b JOIN showtimes s ON s.id = b.showtime_id
+       JOIN rooms r ON r.id = s.room_id JOIN movies m ON m.id = s.movie_id
+      WHERE b.user_id = $1 AND ${where}
+      ORDER BY ${order} LIMIT $2 OFFSET $3`, [user.id, pageSize, (page - 1) * pageSize]);
+  const items = await Promise.all(rows.map(async (b) => {
+    const st = await getShowtime(b.showtime_id);
+    return {
+      id: b.id, status: b.status, total: b.total, code: b.code, createdAt: b.created_at, error: b.error,
+      movie: b.title, movieId: b.movie_id, genre: b.genre, posterUrl: posterUrl(b), startAt: b.start_at, room: b.room,
+      seats: b.seat_ids.map((id) => seatLabel(st.seatById.get(id))),
+    };
+  }));
+  return { total: rows[0]?.total_count || 0, items };
+}
+
+async function getMyBooking(user, bookingId) {
+  const b = await loadBooking(bookingId, { withQr: true });
+  if (!b || b.userId !== user.id) throw new HttpError(404, 'Không tìm thấy đơn');
+  return b;
+}
+
+// ---------- F5: hủy vé + hoàn tiền (Saga) ----------
+// Bước 1 (ở đây, một transaction cục bộ): PAID → CANCELLING + tạo yêu cầu hoàn tiền, gửi job.
+// Các bước sau do Worker làm: gọi cổng hoàn tiền → hủy vé, đơn CANCELLED → mở bán lại ghế.
+async function cancelBooking(bookingId, actor, { enforceDeadline, reason }) {
+  const result = await tx(async (c) => {
+    const { rows } = await c.query(
+      `SELECT b.*, s.start_at FROM bookings b JOIN showtimes s ON s.id = b.showtime_id
+        WHERE b.id = $1 FOR UPDATE OF b`, [bookingId]);
+    const b = rows[0];
+    if (!b) throw new HttpError(404, 'Không tìm thấy đơn');
+    if (enforceDeadline && b.user_id !== actor.id) throw new HttpError(404, 'Không tìm thấy đơn');
+    if (b.status === 'CANCELLING' || b.status === 'CANCELLED') return { booking: b, already: true };
+    if (b.status !== 'PAID') throw new HttpError(409, 'Chỉ hủy được đơn đã thanh toán');
+    if (enforceDeadline) {
+      const deadline = new Date(b.start_at).getTime() - config.cancelBeforeHours * 3600000;
+      if (Date.now() > deadline) throw new HttpError(409, `Chỉ hủy được trước giờ chiếu ít nhất ${config.cancelBeforeHours} giờ`);
+      const used = await c.query('SELECT 1 FROM tickets WHERE booking_id = $1 AND checked_in_at IS NOT NULL LIMIT 1', [b.id]);
+      if (used.rowCount) throw new HttpError(409, 'Vé đã được soát, không hủy được');
+    }
+    await c.query(
+      `UPDATE bookings SET status = 'CANCELLING', cancel_reason = $2, updated_at = now() WHERE id = $1`,
+      [b.id, reason]);
+    await c.query(
+      `INSERT INTO refunds (booking_id, amount, requested_by) VALUES ($1, $2, $3)
+       ON CONFLICT (booking_id) DO UPDATE SET status = 'PENDING', error = NULL, updated_at = now()`,
+      [b.id, b.total, actor.id]);
+    return { booking: b, already: false };
+  });
+  if (!result.already) await publishRefund({ bookingId, showtimeId: result.booking.showtime_id });
+  return { id: bookingId, status: 'CANCELLING', already: result.already };
+}
+
+const cancelMyBooking = (user, bookingId) =>
+  cancelBooking(bookingId, user, { enforceDeadline: true, reason: 'Khách hủy' });
+
+module.exports = {
+  createBooking, getBooking, listMyBookings, getMyBooking, cancelBooking, cancelMyBooking, loadBooking,
+};

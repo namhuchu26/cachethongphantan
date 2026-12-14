@@ -1,12 +1,35 @@
 // Cấu hình đọc từ biến môi trường (xem docker-compose.yml)
+const num = (v, d) => (v === undefined || v === '' ? d : Number(v));
+
 module.exports = {
-  port: Number(process.env.PORT || 3000),
+  port: num(process.env.PORT, 3000),
   serverName: process.env.SERVER_NAME || 'booking-local',
   redisUrl: process.env.REDIS_URL || 'redis://localhost:6380',
   databaseUrl: process.env.DATABASE_URL || 'postgres://cinema:cinema@localhost:5433/cinema',
   amqpUrl: process.env.AMQP_URL || 'amqp://cinema:cinema@localhost:5672',
+  gatewayUrl: process.env.GATEWAY_URL || 'http://localhost:4000',
+
+  // Xác thực (F1)
   jwtSecret: process.env.JWT_SECRET || 'dev-secret',
-  defaultHoldTtl: Number(process.env.HOLD_TTL_SECONDS || 300),
+  accessTokenTtl: process.env.ACCESS_TOKEN_TTL || '15m',
+  refreshTokenDays: num(process.env.REFRESH_TOKEN_DAYS, 7),
+  bcryptRounds: num(process.env.BCRYPT_ROUNDS, 10),
+  adminEmail: process.env.ADMIN_EMAIL || 'admin@cinema.local',
+  adminPassword: process.env.ADMIN_PASSWORD || 'admin123',
+  seedDemoUsers: process.env.SEED_DEMO_USERS !== '0',
+
+  // Vé và QR (F3)
+  qrSecret: process.env.QR_SECRET || 'dev-qr-secret',
+  checkinEarlyMinutes: num(process.env.CHECKIN_EARLY_MINUTES, 120),
+
+  // Quy tắc đặt vé
+  defaultHoldTtl: num(process.env.HOLD_TTL_SECONDS, 300),
   maxSeatsPerHold: 8,
-  paymentExtendSeconds: 120, // gia hạn khóa khi bắt đầu thanh toán
+  paymentExtendSeconds: 120,                                     // gia hạn khóa khi bắt đầu thanh toán
+  bookingCutoffMinutes: num(process.env.BOOKING_CUTOFF_MINUTES, 15), // S3: ngừng bán trước giờ chiếu
+  cancelBeforeHours: num(process.env.CANCEL_BEFORE_HOURS, 2),        // F5: khách hủy trước giờ chiếu
+  cleaningMinutes: num(process.env.CLEANING_MINUTES, 15),            // F4: dọn phòng giữa hai suất
+
+  catalogCacheTtlMs: 60000, // F4: lưới an toàn nếu lỡ mất tin "catalog_changed"
+  shutdownTimeoutMs: 10000, // S4: quá thời gian này thì thoát hẳn
 };

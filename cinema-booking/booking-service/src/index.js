@@ -1,32 +1,58 @@
-// Booking Server – chạy 3 bản giống hệt nhau (booking-1, booking-2, booking-3) sau Nginx.
+// Booking Server – chạy nhiều bản giống hệt nhau (booking-1, booking-2, booking-3) sau Nginx.
 const http = require('http');
+const net = require('net');
 const express = require('express');
 const config = require('./config');
-const { redis } = require('./infra/redis');
+const { redis, closeRedis } = require('./infra/redis');
 const { pool } = require('./infra/db');
-const { connectMq } = require('./infra/mq');
-const { initRealtime } = require('./realtime/socket');
+const { connectMq, mqHealthy, closeMq } = require('./infra/mq');
+const { initRealtime, closeRealtime } = require('./realtime/socket');
 const { startHeartbeat } = require('./services/adminService');
+const { bootstrapUsers } = require('./services/authService');
+const { startCatalogListener } = require('./services/catalogService');
 const routes = require('./routes');
+
+let shuttingDown = false;
 
 async function main() {
   await pool.query('SELECT 1');
   await connectMq();
+  await bootstrapUsers();
+  await startCatalogListener();
 
   const app = express();
-  app.use(express.json());
+  app.set('trust proxy', true);
+  app.use(express.json({ limit: '200kb' }));
 
   // Ghi tên server vào mọi response + đếm số request mỗi server (hiện trên dashboard)
   app.use((req, res, next) => {
     res.set('X-Served-By', config.serverName);
+    // S4: đang tắt → bảo Nginx đóng kết nối keep-alive sau request này, để nó chuyển sang bản khác
+    if (shuttingDown) res.set('Connection', 'close');
     if (req.path.startsWith('/api/')) redis.incr(`stats:requests:${config.serverName}`).catch(() => {});
     next();
   });
 
-  app.get('/health', (_req, res) => res.json({ ok: true, server: config.serverName }));
+  // S5: health check thật – kiểm tra cả Redis, PostgreSQL, RabbitMQ.
+  // Docker dùng nó để biết bản này đã sẵn sàng; đang tắt thì báo 503 để không nhận thêm việc.
+  app.get('/health', async (_req, res) => {
+    const checks = {};
+    const run = async (name, fn) => {
+      try { await Promise.race([fn(), new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 1500))]); checks[name] = 'ok'; } catch (e) { checks[name] = e.message; }
+    };
+    await Promise.all([
+      run('redis', () => redis.ping()),
+      run('postgres', () => pool.query('SELECT 1')),
+      run('rabbitmq', () => mqHealthy()),
+    ]);
+    const ok = !shuttingDown && Object.values(checks).every((v) => v === 'ok');
+    res.status(ok ? 200 : 503).json({ ok, server: config.serverName, shuttingDown, checks });
+  });
   app.use('/api', routes);
 
   app.use((err, _req, res, _next) => {
+    if (err.type === 'entity.too.large') err = Object.assign(new Error('Dữ liệu gửi lên quá lớn'), { status: 413 });
+    if (err.type === 'entity.parse.failed') err = Object.assign(new Error('JSON không hợp lệ'), { status: 400 });
     const status = err.status || 500;
     if (status >= 500) console.error(err);
     res.status(status).json({ error: err.message || 'Lỗi máy chủ', ...(err.extra || {}), server: config.serverName });
@@ -38,15 +64,39 @@ async function main() {
   server.keepAliveTimeout = 65000;
   server.headersTimeout = 66000;
   initRealtime(server);
-  startHeartbeat();
+  const heartbeat = startHeartbeat();
   server.listen(config.port, () => console.log(`[${config.serverName}] listening on :${config.port}`));
 
-  const shutdown = () => {
-    console.log(`[${config.serverName}] shutting down`);
-    redis.del(`server:${config.serverName}`).finally(() => process.exit(0));
+  // S4: TẮT ÊM. Trước đây nhận SIGTERM là thoát ngay → request đang xử lý (vd. đang thanh toán)
+  // bị cắt, khách nhận lỗi 502. Nay: ngừng nhận kết nối mới, chờ request đang chạy xong
+  // (tối đa 10 giây), đóng WebSocket để trình duyệt tự nối sang bản khác, rồi mới thoát.
+  const shutdown = async (signal) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[${config.serverName}] ${signal}: đang tắt êm…`);
+    clearInterval(heartbeat);
+    await redis.del(`server:${config.serverName}`).catch(() => {});
+    const force = setTimeout(() => { console.log('quá thời gian chờ, thoát'); process.exit(0); }, config.shutdownTimeoutMs);
+    force.unref();
+    // 1. Đóng WebSocket → trình duyệt tự nối lại sang bản Booking khác.
+    // 2. Ngừng nhận kết nối TCP mới (Nginx bị từ chối kết nối → chuyển request sang bản khác, an toàn
+    //    vì request chưa được gửi). Gọi thẳng net.Server#close thay vì http.Server#close: bản http
+    //    (Node 19+) tự CẮT các kết nối nó coi là "rảnh", kể cả kết nối Nginx vừa gửi request tới mà
+    //    Node chưa kịp đọc → Nginx nhận "connection reset" và không được gửi lại POST → khách nhận 502.
+    // 3. Kết nối đang mở vẫn được phục vụ nốt (kèm Connection: close) rồi tự đóng. Kết nối rảnh
+    //    Nginx tự bỏ sau keepalive_timeout (4 giây, xem nginx.conf) – trước mốc ép thoát 10 giây.
+    const t0 = Date.now();
+    closeRealtime();
+    await new Promise((resolve) => net.Server.prototype.close.call(server, resolve));
+    console.log(`[${config.serverName}] mọi kết nối đã đóng sau ${Date.now() - t0} ms`);
+    await closeMq();
+    await pool.end().catch(() => {});
+    await closeRedis();
+    console.log(`[${config.serverName}] đã tắt`);
+    process.exit(0);
   };
-  process.on('SIGTERM', shutdown);
-  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
 main().catch((err) => {

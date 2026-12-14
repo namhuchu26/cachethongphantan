@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Vé của tôi – CinemaDS</title>
+  <link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+<main class="narrow-page" style="max-width:900px">
+  <div class="page-head">
+    <div><h1>Vé của tôi</h1><p>Vé điện tử có mã QR – đưa cho nhân viên quét tại cửa phòng chiếu.</p></div>
+  </div>
+  <div class="tabs">
+    <button class="active" data-scope="upcoming">Sắp chiếu</button>
+    <button data-scope="past">Đã xem</button>
+    <button data-scope="cancelled">Đã hủy / thất bại</button>
+  </div>
+  <div id="list"></div>
+  <div class="pager" id="pager"></div>
+</main>
+<script src="/socket.io/socket.io.js"></script>
+<script src="/assets/app.js"></script>
+<script>
+  if (App.requireLogin()) {
+    App.header();
+    const $ = (id) => document.getElementById(id);
+    let scope = 'upcoming', page = 1;
+    const EMPTY = {
+      upcoming: 'Bạn chưa có vé nào sắp chiếu.', past: 'Chưa có phim nào bạn đã xem.', cancelled: 'Không có vé đã hủy hoặc thất bại.',
+    };
+
+    async function load() {
+      $('list').innerHTML = '<div class="skeleton" style="height:110px;margin-bottom:14px"></div><div class="skeleton" style="height:110px"></div>';
+      try {
+        const { total, items } = await App.api(`/me/bookings?scope=${scope}&page=${page}`);
+        $('list').innerHTML = items.length ? items.map((b) => `
+          <a class="ticket-card" href="/ticket.html?id=${b.id}">
+            ${App.poster({ id: b.movieId, title: b.movie, genre: b.genre, posterUrl: b.posterUrl }, { small: true })}
+            <div>
+              <h3>${App.esc(b.movie)}</h3>
+              <div class="info">
+                <span>${App.icon('calendar', 'sm')}${App.date(b.startAt)}</span>
+                <span>${App.icon('clock', 'sm')}${App.hm(b.startAt)}</span>
+                <span>${App.icon('pin', 'sm')}${App.esc(b.room)}</span>
+                <span>${App.icon('seat', 'sm')}${b.seats.map(App.esc).join(', ')}</span>
+              </div>
+              ${b.error ? `<div class="faint tiny" style="margin-top:6px">${App.esc(b.error)}</div>` : ''}
+            </div>
+            <div class="right">${App.statusBadge(b.status)}<b>${App.money(b.total)}</b>${b.code ? `<span class="faint tiny">Mã ${b.code}</span>` : ''}</div>
+          </a>`).join('')
+          : `<div class="panel empty">${App.icon('ticket', 'lg')}<div>${EMPTY[scope]}</div>
+             ${scope === 'upcoming' ? '<a class="btn" style="margin-top:14px" href="/index.html">Xem lịch chiếu</a>' : ''}</div>`;
+        const pages = Math.max(1, Math.ceil(total / 20));
+        $('pager').innerHTML = pages > 1
+          ? `<button class="secondary small" ${page <= 1 ? 'disabled' : ''} id="prev">‹</button> Trang ${page}/${pages}
+             <button class="secondary small" ${page >= pages ? 'disabled' : ''} id="next">›</button>` : '';
+        $('prev')?.addEventListener('click', () => { page--; load(); });
+        $('next')?.addEventListener('click', () => { page++; load(); });
+      } catch (err) {
+        App.msg('list', App.esc(err.message), 'err');
+      }
+    }
+
+    document.querySelectorAll('.tabs button').forEach((b) => b.addEventListener('click', () => {
+      document.querySelectorAll('.tabs button').forEach((x) => x.classList.toggle('active', x === b));
+      scope = b.dataset.scope; page = 1; load();
+    }));
+    load();
+    // Đơn đổi trạng thái (thanh toán xong, hoàn tiền xong) → tải lại danh sách
+    App.socket().on('booking_result', () => load());
+  }
+</script>
+</body>
+</html>

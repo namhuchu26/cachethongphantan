@@ -19,6 +19,9 @@ const REQUESTS = Number(opt('requests', 5000));
 const CONCURRENCY = Number(opt('concurrency', 200));
 const USERS = Number(opt('users', 300));
 const RESET = !args.includes('--no-reset');
+const ADMIN_EMAIL = opt('admin', process.env.ADMIN_EMAIL || 'admin@cinema.local');
+const ADMIN_PASSWORD = opt('admin-password', process.env.ADMIN_PASSWORD || 'admin123');
+const LOAD_PASSWORD = 'loadtest123';
 
 async function call(path, { method = 'GET', body, token } = {}) {
   const res = await fetch(`${BASE}/api${path}`, {
@@ -35,22 +38,37 @@ const percentile = (arr, p) => {
   return s[Math.min(s.length - 1, Math.floor((p / 100) * s.length))] ?? 0;
 };
 
+/** Đăng nhập khách thứ i; lần chạy đầu thì đăng ký tài khoản */
+async function customerToken(i) {
+  const email = `khach${i}@loadtest.local`;
+  let r = await call('/auth/login', { method: 'POST', body: { email, password: LOAD_PASSWORD } });
+  if (r.status === 401) {
+    r = await call('/auth/register', { method: 'POST', body: { email, password: LOAD_PASSWORD, fullName: `Khách tải ${i}` } });
+  }
+  if (!r.data?.accessToken) throw new Error(`Không đăng nhập được ${email}: ${r.data?.error || r.status}`);
+  return r.data.accessToken;
+}
+
 async function main() {
-  const stats = (await call('/admin/stats')).data;
+  const login = await call('/auth/login', { method: 'POST', body: { email: ADMIN_EMAIL, password: ADMIN_PASSWORD } });
+  if (!login.data?.accessToken) throw new Error(`Không đăng nhập được admin (${ADMIN_EMAIL}): ${login.data?.error || login.status}`);
+  const admin = login.data.accessToken;
+  const stats = (await call('/admin/stats', { token: admin })).data;
   console.log(`\nKhóa phân tán: ${stats.settings.lockEnabled ? 'BẬT' : 'TẮT'}  |  server sống: ${stats.servers.filter((s) => s.alive).map((s) => s.name).join(', ')}`);
 
   if (RESET) {
-    await call('/admin/reset', { method: 'POST', body: { showtimeId: SHOWTIME } });
+    await call('/admin/reset', { method: 'POST', body: { showtimeId: SHOWTIME }, token: admin });
     console.log(`Đã reset suất chiếu ${SHOWTIME}`);
   }
   const seatIds = (await call(`/showtimes/${SHOWTIME}/seats`)).data.seats
     .filter((s) => s.status === 'free').map((s) => s.id);
-  console.log(`Ghế trống: ${seatIds.length}. Đăng nhập ${USERS} người dùng…`);
+  console.log(`Ghế trống: ${seatIds.length}. Đăng nhập ${USERS} khách (lần đầu sẽ tự đăng ký, mất vài chục giây)…`);
 
-  const tokens = [];
-  for (let i = 0; i < USERS; i++) {
-    tokens.push((await call('/auth/login', { method: 'POST', body: { name: `khach${i}` } })).data.token);
-  }
+  const tokens = new Array(USERS);
+  let nextUser = 0;
+  await Promise.all(Array.from({ length: 20 }, async () => {
+    while (nextUser < USERS) { const i = nextUser++; tokens[i] = await customerToken(i); }
+  }));
 
   console.log(`Bắn ${REQUESTS} request giữ ghế, ${CONCURRENCY} request đồng thời…\n`);
   const winnersBySeat = new Map();

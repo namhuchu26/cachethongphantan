@@ -1,67 +1,151 @@
-// Toàn bộ REST API. Mọi API đều stateless: server nào trả lời cũng được.
+// Toàn bộ REST API.
+//   /api/auth/*     đăng ký, đăng nhập, refresh, đăng xuất         (F1)
+//   /api/...        phim, suất chiếu, sơ đồ ghế, giữ ghế, thanh toán
+//   /api/me/*       tài khoản, Vé của tôi, hủy vé                   (F1, F2, F5)
+//   /api/checkin    soát vé – nhân viên                           (F3)
+//   /api/admin/*    quản trị – admin                              (F4, F6, F7, dashboard)
 const express = require('express');
-const { wrap, HttpError } = require('../errors');
-const { requireUser, signToken } = require('../middleware/auth');
+const { HttpError, wrap, check } = require('../errors');
+const { requireUser, optionalUser, requireRole } = require('../middleware/auth');
+const auth = require('../services/authService');
 const catalog = require('../services/catalogService');
 const holds = require('../services/holdService');
 const bookings = require('../services/bookingService');
+const tickets = require('../services/ticketService');
+const users = require('../services/userAdminService');
+const adminCatalog = require('../services/adminCatalogService');
+const adminBookings = require('../services/adminBookingService');
+const reports = require('../services/reportService');
+const gateway = require('../services/gatewayAdmin');
 const admin = require('../services/adminService');
 const settings = require('../services/settings');
+const { listAudit } = require('../services/audit');
 
 const router = express.Router();
+const id = (v, name = 'Mã') => check.int(v, name, { min: 1 });
+const page = (q) => Math.max(1, Number(q.page) || 1);
 
-// ---- Đăng nhập ----
-router.post('/auth/login', (req, res) => {
-  const name = String(req.body?.name || '').trim();
-  if (!/^[\p{L}\p{N} _.-]{2,30}$/u.test(name)) throw new HttpError(400, 'Tên dài 2–30 ký tự, không ký tự đặc biệt');
-  res.json({ token: signToken(name), userId: name });
-});
+// ---------- F1: tài khoản ----------
+router.post('/auth/register', wrap(async (req, res) => res.status(201).json(await auth.register(req.body))));
+router.post('/auth/login', wrap(async (req, res) => res.json(await auth.login(req.body, req.get('x-real-ip') || req.ip))));
+router.post('/auth/refresh', wrap(async (req, res) => res.json(await auth.refresh(req.body))));
+router.post('/auth/logout', wrap(async (req, res) => { await auth.logout(req.body); res.status(204).end(); }));
 
-// ---- Phim, suất chiếu, sơ đồ ghế ----
+router.get('/me', requireUser, wrap(async (req, res) => res.json(await auth.me(req.user.id))));
+router.put('/me', requireUser, wrap(async (req, res) => res.json(await auth.updateProfile(req.user.id, req.body))));
+router.put('/me/password', requireUser, wrap(async (req, res) => res.json(await auth.changePassword(req.user.id, req.body))));
+
+// ---------- Phim, suất chiếu, sơ đồ ghế ----------
 router.get('/movies', wrap(async (_req, res) => res.json(await catalog.listMovies())));
-router.get('/movies/:id/showtimes', wrap(async (req, res) =>
-  res.json(await catalog.listShowtimes(Number(req.params.id)))));
-router.get('/showtimes/:id/seats', wrap(async (req, res) =>
-  res.json(await catalog.seatMap(Number(req.params.id)))));
+router.get('/movies/:id/showtimes', wrap(async (req, res) => res.json(await catalog.listShowtimes(id(req.params.id)))));
+router.get('/movies/:id/poster', wrap(async (req, res) => {
+  const p = await catalog.getPoster(id(req.params.id));
+  const etag = `"poster-${req.params.id}-${p.poster_version}"`;
+  res.set({ ETag: etag, 'Cache-Control': 'public, max-age=86400' });
+  if (req.get('if-none-match') === etag) return res.status(304).end();
+  res.type(p.poster_mime).send(p.poster);
+}));
+router.get('/showtimes/:id/seats', optionalUser, wrap(async (req, res) =>
+  res.json(await catalog.seatMap(id(req.params.id), req.user))));
 
-// ---- Giữ ghế / nhả ghế ----
+// ---------- Giữ ghế / nhả ghế ----------
 // body: { seatIds: [...], holdToken?: "..." } – có holdToken thì gộp ghế vào lượt giữ đang có
 router.post('/showtimes/:id/holds', requireUser, wrap(async (req, res) =>
-  res.status(201).json(await holds.holdSeats(
-    req.userId, Number(req.params.id), req.body?.seatIds, req.body?.holdToken))));
-// nhả một ghế trong lượt giữ
+  res.status(201).json(await holds.holdSeats(req.user, id(req.params.id), req.body?.seatIds, req.body?.holdToken))));
 router.delete('/holds/:token/seats/:seatId', requireUser, wrap(async (req, res) =>
-  res.json(await holds.releaseSeats(req.userId, req.params.token, [Number(req.params.seatId)]))));
-// nhả tất cả ghế của lượt giữ
+  res.json(await holds.releaseSeats(req.user, req.params.token, [id(req.params.seatId)]))));
 router.delete('/holds/:token', requireUser, wrap(async (req, res) =>
-  res.json(await holds.releaseSeats(req.userId, req.params.token))));
+  res.json(await holds.releaseSeats(req.user, req.params.token))));
 
-// ---- Thanh toán ----
+// ---------- Thanh toán ----------
 router.post('/bookings', requireUser, wrap(async (req, res) => {
-  const { booking, duplicate } = await bookings.createBooking(
-    req.userId, req.body?.holdToken, req.get('idempotency-key'));
+  const { booking, duplicate } = await bookings.createBooking(req.user, req.body?.holdToken, req.get('idempotency-key'));
   res.status(202).json({ ...booking, duplicate });
 }));
-router.get('/bookings/:id', requireUser, wrap(async (req, res) =>
-  res.json(await bookings.getBooking(req.userId, req.params.id))));
+router.get('/bookings/:id', requireUser, wrap(async (req, res) => res.json(await bookings.getBooking(req.user, req.params.id))));
 
-// ---- Dashboard / demo (không cần đăng nhập cho tiện demo) ----
-router.get('/admin/stats', wrap(async (_req, res) => res.json(await admin.getStats())));
-router.put('/admin/lock', wrap(async (req, res) => {
+// ---------- F2 + F5: Vé của tôi, hủy vé ----------
+router.get('/me/bookings', requireUser, wrap(async (req, res) =>
+  res.json(await bookings.listMyBookings(req.user, { scope: req.query.scope, page: page(req.query) }))));
+router.get('/me/bookings/:id', requireUser, wrap(async (req, res) => res.json(await bookings.getMyBooking(req.user, req.params.id))));
+router.post('/me/bookings/:id/cancel', requireUser, wrap(async (req, res) =>
+  res.status(202).json(await bookings.cancelMyBooking(req.user, req.params.id))));
+
+// ---------- F3: soát vé ----------
+router.post('/checkin', requireUser, requireRole('staff', 'admin'), wrap(async (req, res) =>
+  res.json(await tickets.checkin(req.body?.code, req.user))));
+
+// ================= Quản trị (chỉ admin) =================
+const adm = express.Router();
+adm.use(requireUser, requireRole('admin'));
+
+// Phim
+adm.get('/movies', wrap(async (_req, res) => res.json(await adminCatalog.listMovies())));
+adm.post('/movies', wrap(async (req, res) => res.status(201).json(await adminCatalog.createMovie(req.user, req.body))));
+adm.put('/movies/:id', wrap(async (req, res) => { await adminCatalog.updateMovie(req.user, id(req.params.id), req.body); res.status(204).end(); }));
+adm.put('/movies/:id/poster', express.raw({ type: 'image/*', limit: '3mb' }), wrap(async (req, res) => {
+  await adminCatalog.uploadPoster(req.user, id(req.params.id), req.body, req.get('content-type'));
+  res.status(204).end();
+}));
+// Phòng chiếu
+adm.get('/rooms', wrap(async (_req, res) => res.json(await adminCatalog.listRooms())));
+adm.get('/rooms/:id', wrap(async (req, res) => res.json(await adminCatalog.getRoom(id(req.params.id)))));
+adm.post('/rooms', wrap(async (req, res) => res.status(201).json(await adminCatalog.createRoom(req.user, req.body))));
+adm.put('/rooms/:id', wrap(async (req, res) => { await adminCatalog.updateRoom(req.user, id(req.params.id), req.body); res.status(204).end(); }));
+// Suất chiếu
+adm.get('/showtimes', wrap(async (req, res) => res.json(await adminCatalog.listShowtimes({
+  from: req.query.from ? check.date(req.query.from, 'Từ ngày') : null,
+  to: req.query.to ? check.date(req.query.to, 'Đến ngày') : null,
+  movieId: req.query.movieId ? id(req.query.movieId) : null,
+  roomId: req.query.roomId ? id(req.query.roomId) : null,
+  includeCancelled: req.query.includeCancelled === '1',
+}))));
+adm.post('/showtimes', wrap(async (req, res) => res.status(201).json(await adminCatalog.createShowtime(req.user, req.body))));
+adm.put('/showtimes/:id', wrap(async (req, res) => { await adminCatalog.updateShowtime(req.user, id(req.params.id), req.body); res.status(204).end(); }));
+adm.post('/showtimes/:id/cancel', wrap(async (req, res) => res.json(await adminCatalog.cancelShowtime(req.user, id(req.params.id)))));
+// Đơn hàng
+adm.get('/bookings', wrap(async (req, res) => res.json(await adminBookings.searchBookings({
+  q: String(req.query.q || '').trim(), status: req.query.status, page: page(req.query),
+}))));
+adm.get('/bookings/:id', wrap(async (req, res) => res.json(await adminBookings.getBookingDetail(req.params.id))));
+adm.post('/bookings/:id/cancel', wrap(async (req, res) => res.status(202).json(await adminBookings.adminCancel(req.user, req.params.id, req.body?.reason))));
+adm.post('/bookings/:id/retry-refund', wrap(async (req, res) => { await adminBookings.retryRefund(req.user, req.params.id); res.status(202).json({ ok: true }); }));
+// Người dùng
+adm.get('/users', wrap(async (req, res) => res.json(await users.listUsers({
+  q: String(req.query.q || '').trim(), role: req.query.role || '', page: page(req.query),
+}))));
+adm.put('/users/:id', wrap(async (req, res) => res.json(await users.updateUser(req.user, req.params.id, req.body))));
+adm.post('/users/:id/reset-password', wrap(async (req, res) => { await users.resetPassword(req.user, req.params.id, req.body); res.status(204).end(); }));
+// Báo cáo
+adm.get('/reports', wrap(async (req, res) => res.json(await reports.report(req.query))));
+adm.get('/reports/export.csv', wrap(async (req, res) => {
+  const rep = await reports.report(req.query);
+  res.set('Content-Disposition', `attachment; filename="doanh-thu-${rep.from}-${rep.to}.csv"`);
+  res.type('text/csv; charset=utf-8').send(reports.toCsv(rep));
+}));
+// Nhật ký thao tác
+adm.get('/audit', wrap(async (req, res) => res.json(await listAudit({ page: page(req.query) }))));
+// Cổng thanh toán giả lập (F7)
+adm.get('/gateway', wrap(async (_req, res) => res.json(await gateway.getControl())));
+adm.put('/gateway', wrap(async (req, res) => res.json(await gateway.setControl(req.body))));
+adm.get('/gateway/transactions', wrap(async (_req, res) => res.json(await gateway.transactions())));
+// Vận hành / demo (dashboard)
+adm.get('/stats', wrap(async (_req, res) => res.json(await admin.getStats())));
+adm.put('/lock', wrap(async (req, res) => {
   await settings.setLockEnabled(Boolean(req.body?.enabled));
   res.json(await settings.getSettings());
 }));
-router.put('/admin/hold-ttl', wrap(async (req, res) => {
+adm.put('/hold-ttl', wrap(async (req, res) => {
   const seconds = Number(req.body?.seconds);
   if (!Number.isInteger(seconds) || seconds < 10 || seconds > 3600) throw new HttpError(400, 'TTL từ 10 đến 3600 giây');
   await settings.setHoldTtl(seconds);
   res.json(await settings.getSettings());
 }));
-router.post('/admin/reset', wrap(async (req, res) =>
-  res.json(await admin.resetShowtime(Number(req.body?.showtimeId || 1)))));
-router.post('/admin/reset-counters', wrap(async (_req, res) => {
-  await admin.resetCounters();
-  res.json({ ok: true });
-}));
+adm.post('/reset', wrap(async (req, res) => res.json(await admin.resetShowtime(id(req.body?.showtimeId || 1)))));
+adm.post('/reset-counters', wrap(async (_req, res) => { await admin.resetCounters(); res.json({ ok: true }); }));
+
+router.use('/admin', adm);
+
+router.use((_req, _res, next) => next(new HttpError(404, 'Không tìm thấy API')));
 
 module.exports = router;

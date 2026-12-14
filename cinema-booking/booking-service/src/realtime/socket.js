@@ -1,11 +1,11 @@
 // Socket.IO + Redis adapter.
-// Mỗi người xem có thể kết nối vào một server khác nhau. Redis adapter chuyển sự kiện
-// giữa các server, nên emit ở server 1 thì client đang nối với server 2, 3 cũng nhận được.
+// Mỗi người xem có thể kết nối vào một bản Booking khác nhau. Redis adapter chuyển sự kiện
+// giữa các bản, nên emit ở booking-1 thì client đang nối với booking-2, 3 cũng nhận được.
 const { Server } = require('socket.io');
 const { createAdapter } = require('@socket.io/redis-adapter');
-const jwt = require('jsonwebtoken');
 const config = require('../config');
 const { pubClient, subClient } = require('../infra/redis');
+const { verifyAccessToken } = require('../middleware/auth');
 
 let io = null;
 
@@ -13,12 +13,13 @@ function initRealtime(httpServer) {
   io = new Server(httpServer, { cors: { origin: '*' } });
   io.adapter(createAdapter(pubClient, subClient));
 
-  io.on('connection', (socket) => {
+  io.on('connection', async (socket) => {
     const token = socket.handshake.auth && socket.handshake.auth.token;
     if (token) {
       try {
-        socket.data.userId = jwt.verify(token, config.jwtSecret).sub;
-        socket.join(`user:${socket.data.userId}`); // để gửi kết quả đặt vé riêng cho người đó
+        const user = await verifyAccessToken(token);
+        socket.data.userId = user.id;
+        socket.join(`user:${user.id}`); // để gửi kết quả đặt vé / hoàn tiền riêng cho người đó
       } catch { /* khách chưa đăng nhập vẫn xem được sơ đồ ghế */ }
     }
     socket.emit('hello', { server: config.serverName });
@@ -33,4 +34,12 @@ function toShowtime(showtimeId, event, payload) {
   if (io) io.to(`showtime:${showtimeId}`).emit(event, { ...payload, showtimeId, by: config.serverName });
 }
 
-module.exports = { initRealtime, toShowtime };
+/** S4: ngắt mọi WebSocket của bản này để trình duyệt tự nối lại sang bản Booking khác.
+ *  Không dùng io.close() vì nó gọi http.Server#close (cắt cả kết nối HTTP đang nhận request). */
+function closeRealtime() {
+  if (!io) return;
+  io.local.disconnectSockets(true);
+  io.engine.close();
+}
+
+module.exports = { initRealtime, toShowtime, closeRealtime };

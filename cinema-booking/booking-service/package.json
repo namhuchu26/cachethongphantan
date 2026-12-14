@@ -1,20 +1,23 @@
 {
   "name": "booking-service",
-  "version": "1.0.0",
+  "version": "2.0.0",
+  "private": true,
   "description": "Booking Server: API dat ve + Socket.IO, chay nhieu ban sao sau Nginx",
   "main": "src/index.js",
   "type": "commonjs",
   "scripts": {
     "start": "node src/index.js",
-    "test": "node --test tests/"
+    "test": "node --test tests/*.test.js"
   },
   "dependencies": {
-    "@socket.io/redis-adapter": "^8.3.0",
-    "amqplib": "^0.10.4",
-    "express": "^4.21.0",
-    "ioredis": "^5.4.1",
-    "jsonwebtoken": "^9.0.2",
-    "pg": "^8.13.0",
-    "socket.io": "^4.8.0"
+    "@socket.io/redis-adapter": "8.3.0",
+    "amqplib": "0.10.4",
+    "bcryptjs": "2.4.3",
+    "express": "4.21.1",
+    "ioredis": "5.4.1",
+    "jsonwebtoken": "9.0.2",
+    "pg": "8.13.1",
+    "qrcode": "1.5.4",
+    "socket.io": "4.8.1"
   }
 }

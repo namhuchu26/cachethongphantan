@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tài khoản – CinemaDS</title>
+  <link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+<main class="narrow-page">
+  <div class="profile-head" id="head"></div>
+  <section class="panel">
+    <div class="panel-title"><h3>Thông tin cá nhân</h3></div>
+    <form id="profile">
+      <label class="field">Email<input id="email" disabled></label>
+      <div class="form-grid">
+        <label class="field">Họ tên<input id="name" required minlength="2" maxlength="60"></label>
+        <label class="field">Số điện thoại<input id="phone"></label>
+      </div>
+      <button>Lưu thay đổi</button>
+    </form>
+  </section>
+  <section class="panel">
+    <div class="panel-title"><h3>Đổi mật khẩu</h3></div>
+    <p class="muted small">Đổi mật khẩu sẽ đăng xuất mọi thiết bị khác ngay lập tức – trên mọi bản Booking Server, vì phiên đăng nhập được thu hồi qua Redis dùng chung.</p>
+    <form id="pw">
+      <label class="field">Mật khẩu hiện tại<input id="old" type="password" required autocomplete="current-password"></label>
+      <div class="form-grid">
+        <label class="field">Mật khẩu mới<input id="new1" type="password" required minlength="6" autocomplete="new-password"></label>
+        <label class="field">Nhập lại mật khẩu mới<input id="new2" type="password" required autocomplete="new-password"></label>
+      </div>
+      <button>Đổi mật khẩu</button>
+    </form>
+    <div id="wMsg"></div>
+  </section>
+</main>
+<script src="/assets/app.js"></script>
+<script>
+  if (App.requireLogin()) {
+    App.header();
+    const $ = (id) => document.getElementById(id);
+    App.api('/me').then((u) => {
+      $('email').value = u.email; $('name').value = u.fullName; $('phone').value = u.phone;
+      $('head').innerHTML = `<span class="avatar lg">${App.esc(App.initials(u.fullName))}</span>
+        <div><h1>${App.esc(u.fullName)}</h1><div class="muted">${App.esc(u.email)} · <span class="badge">${App.ROLES[u.role]}</span> · thành viên từ ${App.date(u.createdAt)}</div></div>`;
+    });
+    $('profile').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      try {
+        const u = await App.api('/me', { method: 'PUT', body: { fullName: $('name').value.trim(), phone: $('phone').value.trim() } });
+        localStorage.setItem('user', JSON.stringify(u));
+        App.toast('Đã lưu thông tin.');
+      } catch (err) { App.toast(App.esc(err.message), 'err'); }
+    });
+    $('pw').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if ($('new1').value !== $('new2').value) return App.msg('wMsg', 'Hai mật khẩu mới không khớp', 'err');
+      try {
+        App.saveSession(await App.api('/me/password', { method: 'PUT', body: { oldPassword: $('old').value, newPassword: $('new1').value } }));
+        e.target.reset();
+        App.msg('wMsg', '');
+        App.toast('Đã đổi mật khẩu. Các thiết bị khác đã bị đăng xuất.');
+      } catch (err) { App.msg('wMsg', App.esc(err.message), 'err'); }
+    });
+  }
+</script>
+</body>
+</html>

@@ -1,0 +1,11 @@
+{
+  "name": "cinema-booking",
+  "private": true,
+  "description": "Lenh tien ich chay tren may: kiem thu va kiem thu tai (can he thong dang chay bang docker compose)",
+  "scripts": {
+    "test:unit": "cd booking-service && npm test",
+    "test:integration": "node --test tests/*.test.mjs",
+    "test:all": "npm run test:unit && npm run test:integration",
+    "loadtest": "node loadtest/rush.js"
+  }
+}

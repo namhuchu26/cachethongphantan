@@ -1,0 +1,19 @@
+# Thư viện cài trên máy (Docker tự cài trong image)
+node_modules/
+npm-debug.log*
+
+# Bí mật – không bao giờ commit
+.env
+.env.*
+!.env.example
+
+# File tạm của draw.io, Word, Office
+*.bkp
+.$*
+~$*
+
+# Hệ điều hành / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,15 +1,28 @@
 # Hệ thống đặt vé xem phim phân tán
 # Chạy:  docker compose up -d --build     → mở http://localhost:8080
+# Đổi schema/seed thì tạo lại dữ liệu:  docker compose down -v && docker compose up -d --build
 x-booking: &booking
   build: ./booking-service
   restart: unless-stopped
+  stop_grace_period: 15s          # S4: đủ thời gian để tắt êm (chờ request đang chạy xong)
   environment: &booking-env
     PORT: "3000"
     REDIS_URL: redis://redis:6379
     DATABASE_URL: postgres://cinema:cinema@postgres:5432/cinema
     AMQP_URL: amqp://cinema:cinema@rabbitmq:5672
-    JWT_SECRET: doi-thanh-chuoi-bi-mat
+    GATEWAY_URL: http://payment-gateway:4000
+    JWT_SECRET: ${JWT_SECRET:-doi-thanh-chuoi-bi-mat}
+    QR_SECRET: ${QR_SECRET:-doi-thanh-chuoi-bi-mat-cho-qr}
+    ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@cinema.local}
+    ADMIN_PASSWORD: ${ADMIN_PASSWORD:-admin123}
+    SEED_DEMO_USERS: "1"
     HOLD_TTL_SECONDS: "300"
+  healthcheck:                    # S5: /health kiểm tra cả Redis, PostgreSQL, RabbitMQ
+    test: ["CMD", "wget", "-qO-", "http://localhost:3000/health"]
+    interval: 5s
+    timeout: 3s
+    retries: 3
+    start_period: 20s
   depends_on:
     postgres: { condition: service_healthy }
     redis: { condition: service_healthy }
@@ -18,7 +31,7 @@ x-booking: &booking
 services:
   postgres:
     image: postgres:16-alpine
-    container_name: cinema-postgres
+    container_name: cds-postgres
     environment:
       POSTGRES_USER: cinema
       POSTGRES_PASSWORD: cinema
@@ -35,7 +48,7 @@ services:
 
   redis:
     image: redis:7-alpine
-    container_name: cinema-redis
+    container_name: cds-redis
     # Ex = bật thông báo khi key hết hạn (Expiry Listener cần)
     command: ["redis-server", "--notify-keyspace-events", "Ex"]
     ports: ["6380:6379"]
@@ -46,7 +59,7 @@ services:
 
   rabbitmq:
     image: rabbitmq:3-management-alpine
-    container_name: cinema-rabbitmq
+    container_name: cds-rabbitmq
     environment:
       RABBITMQ_DEFAULT_USER: cinema
       RABBITMQ_DEFAULT_PASS: cinema
@@ -73,6 +86,20 @@ services:
     container_name: booking-3
     environment: { <<: *booking-env, SERVER_NAME: booking-3 }
 
+  # F7: cổng thanh toán giả lập – đóng vai ngân hàng bên ngoài, không mở qua Nginx
+  payment-gateway:
+    build: ./payment-gateway
+    container_name: payment-gateway
+    restart: unless-stopped
+    environment:
+      STATE_FILE: /data/state.json
+    volumes:
+      - gwdata:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:4000/health"]
+      interval: 5s
+      retries: 10
+
   payment-worker:
     build: ./payment-worker
     container_name: payment-worker
@@ -81,11 +108,13 @@ services:
       REDIS_URL: redis://redis:6379
       DATABASE_URL: postgres://cinema:cinema@postgres:5432/cinema
       AMQP_URL: amqp://cinema:cinema@rabbitmq:5672
-      PAYMENT_DELAY_MS: "800"
+      GATEWAY_URL: http://payment-gateway:4000
+      GATEWAY_TIMEOUT_MS: "5000"
     depends_on:
       postgres: { condition: service_healthy }
       redis: { condition: service_healthy }
       rabbitmq: { condition: service_healthy }
+      payment-gateway: { condition: service_healthy }
 
   expiry-listener:
     build: ./expiry-listener
@@ -98,13 +127,17 @@ services:
 
   nginx:
     image: nginx:alpine
-    container_name: cinema-nginx
+    container_name: cds-nginx
     ports: ["8080:80"]
     volumes:
       - ./nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro
       - ./frontend:/usr/share/nginx/html:ro
-    depends_on: [booking-1, booking-2, booking-3]
+    depends_on:
+      booking-1: { condition: service_healthy }
+      booking-2: { condition: service_healthy }
+      booking-3: { condition: service_healthy }
 
 volumes:
   pgdata:
   mqdata:
+  gwdata:
