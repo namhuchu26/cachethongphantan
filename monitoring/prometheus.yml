@@ -1,0 +1,90 @@
+# Prometheus của BẢN CỤM (giai đoạn 4, hạng mục 7) – chạy ở phần "ngoài cụm".
+# Thu số liệu của mọi thành phần trên 3 máy mỗi 5 giây. Nhãn "may" cho biết thành phần nằm ở máy nào.
+# Lên 3 máy thật (giai đoạn 5): thay 172.29.0.11/12/13 bằng IP Tailscale của 3 máy.
+global:
+  scrape_interval: 5s
+  scrape_timeout: 4s
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  - job_name: booking
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["172.29.0.11:3000"]
+        labels: { may: may1 }
+      - targets: ["172.29.0.12:3000"]
+        labels: { may: may2 }
+      - targets: ["172.29.0.13:3000"]
+        labels: { may: may3 }
+
+  - job_name: worker
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["172.29.0.11:9101"]
+        labels: { may: may1 }
+      - targets: ["172.29.0.12:9101"]
+        labels: { may: may2 }
+      - targets: ["172.29.0.13:9101"]
+        labels: { may: may3 }
+
+  - job_name: listener
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["172.29.0.11:9102"]
+        labels: { may: may1 }
+      - targets: ["172.29.0.12:9102"]
+        labels: { may: may2 }
+      - targets: ["172.29.0.13:9102"]
+        labels: { may: may3 }
+
+  - job_name: rabbitmq
+    metrics_path: /metrics/per-object
+    static_configs:
+      - targets: ["172.29.0.11:15692"]
+        labels: { may: may1 }
+      - targets: ["172.29.0.12:15692"]
+        labels: { may: may2 }
+      - targets: ["172.29.0.13:15692"]
+        labels: { may: may3 }
+
+  - job_name: patroni
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["172.29.0.11:8008"]
+        labels: { may: may1 }
+      - targets: ["172.29.0.12:8008"]
+        labels: { may: may2 }
+      - targets: ["172.29.0.13:8008"]
+        labels: { may: may3 }
+
+  - job_name: etcd
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["172.29.0.11:2379"]
+        labels: { may: may1 }
+      - targets: ["172.29.0.12:2379"]
+        labels: { may: may2 }
+      - targets: ["172.29.0.13:2379"]
+        labels: { may: may3 }
+
+  # Redis: một redis_exporter ở ngoài cụm hỏi lần lượt 3 nút (mẫu "multi-target")
+  - job_name: redis
+    metrics_path: /scrape
+    static_configs:
+      - targets: ["redis://172.29.0.11:6379"]
+        labels: { may: may1 }
+      - targets: ["redis://172.29.0.12:6379"]
+        labels: { may: may2 }
+      - targets: ["redis://172.29.0.13:6379"]
+        labels: { may: may3 }
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: 172.29.0.23:9121

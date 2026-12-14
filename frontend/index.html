@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CinemaDS – Đặt vé xem phim</title>
+  <link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+<main>
+  <section id="hero"></section>
+  <div class="page-head">
+    <div><h1>Lịch chiếu</h1><p>Chọn ngày, chọn suất – ghế được giữ ngay khi bạn bấm.</p></div>
+  </div>
+  <div class="day-strip" id="days"></div>
+  <div class="movie-list" id="movies">
+    <div class="skeleton" style="height:200px"></div><div class="skeleton" style="height:200px"></div>
+  </div>
+</main>
+
+<script src="/assets/app.js"></script>
+<script>
+  App.header();
+  const $ = (id) => document.getElementById(id);
+  const dayKey = (d) => { const x = new Date(d); return `${x.getFullYear()}-${x.getMonth() + 1}-${x.getDate()}`; };
+  const WEEK = ['CN', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7'];
+  let movies = [], showtimes = new Map(), day = dayKey(new Date());
+
+  function renderHero() {
+    const featured = movies.find((m) => showtimes.get(m.id).length) || movies[0];
+    if (!featured) return;
+    const next = showtimes.get(featured.id)[0];
+    $('hero').innerHTML = `<div class="hero" style="--pg:${App.posterGradient(featured)}">
+      ${App.poster(featured)}
+      <div>
+        <div class="eyebrow">${App.icon('zap', 'sm')} Đang chiếu</div>
+        <h1>${App.esc(featured.title)}</h1>
+        <div class="meta"><span class="chip">${App.esc(featured.genre)}</span><span class="chip">${App.icon('clock', 'sm')}${featured.durationMin} phút</span></div>
+        <p>${App.esc(featured.description)}</p>
+        ${next ? `<a class="btn lg" href="/seats.html?showtime=${next.id}">${App.icon('ticket', 'sm')}Đặt vé suất ${App.hm(next.start_at)} · ${App.date(next.start_at).slice(0, 5)}</a>` : ''}
+      </div></div>`;
+  }
+
+  function renderDays() {
+    const today = new Date(); today.setHours(0, 0, 0, 0);
+    const all = [...showtimes.values()].flat();
+    let html = '';
+    for (let i = 0; i < 7; i++) {
+      const d = new Date(today.getTime() + i * 86400000);
+      const k = dayKey(d);
+      const has = all.some((s) => dayKey(s.start_at) === k);
+      html += `<button data-day="${k}" class="${k === day ? 'active' : ''}" ${has ? '' : 'disabled'}>
+        <span class="w">${i === 0 ? 'Hôm nay' : WEEK[d.getDay()]}</span><span class="d">${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}</span></button>`;
+    }
+    $('days').innerHTML = html;
+    $('days').querySelectorAll('button').forEach((b) => b.addEventListener('click', () => { day = b.dataset.day; renderDays(); renderMovies(); }));
+  }
+
+  function renderMovies() {
+    const rows = movies.map((m) => ({ m, list: showtimes.get(m.id).filter((s) => dayKey(s.start_at) === day) }))
+      .filter((r) => r.list.length);
+    $('movies').innerHTML = rows.length ? rows.map(({ m, list }) => `
+      <article class="movie-row">
+        ${App.poster(m)}
+        <div>
+          <h2>${App.esc(m.title)}</h2>
+          <div class="meta"><span class="chip">${App.esc(m.genre)}</span><span class="chip">${App.icon('clock', 'sm')}${m.durationMin} phút</span></div>
+          <p class="desc">${App.esc(m.description)}</p>
+          <div class="slots">${list.map((s) => `<a class="slot" href="/seats.html?showtime=${s.id}"><b>${App.hm(s.start_at)}</b><span>${App.esc(s.room_name)} · từ ${Math.round(s.price / 1000)}k</span></a>`).join('')}</div>
+        </div>
+      </article>`).join('')
+      : `<div class="panel empty">${App.icon('calendar', 'lg')}<div>Không có suất chiếu nào trong ngày này.</div></div>`;
+  }
+
+  (async () => {
+    movies = await App.api('/movies');
+    const lists = await Promise.all(movies.map((m) => App.api(`/movies/${m.id}/showtimes`)));
+    movies.forEach((m, i) => showtimes.set(m.id, lists[i]));
+    // Mặc định chọn ngày gần nhất có suất chiếu
+    const first = lists.flat().map((s) => new Date(s.start_at)).sort((a, b) => a - b)[0];
+    if (first) day = dayKey(first);
+    renderHero(); renderDays(); renderMovies();
+  })().catch((err) => App.msg('movies', `Không tải được lịch chiếu: ${App.esc(err.message)}`, 'err'));
+</script>
+</body>
+</html>

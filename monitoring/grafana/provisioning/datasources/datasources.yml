@@ -1,0 +1,14 @@
+# Nguồn dữ liệu Grafana dựng sẵn (giai đoạn 4): Prometheus (số liệu) + Jaeger (trace)
+apiVersion: 1
+datasources:
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: http://172.29.0.21:9090
+    isDefault: true
+  - name: Jaeger
+    uid: jaeger
+    type: jaeger
+    access: proxy
+    url: http://172.29.0.24:16686

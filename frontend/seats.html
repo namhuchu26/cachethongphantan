@@ -1,0 +1,359 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Chọn ghế – CinemaDS</title>
+  <link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+<main class="wide">
+  <a class="back" href="/index.html" id="backLink"></a>
+  <div class="show-head" id="head"><div class="skeleton" style="height:90px;width:100%"></div></div>
+  <div id="notice"></div>
+
+  <div class="layout">
+    <section class="panel seat-stage">
+      <div class="screen"><div class="screen-glow"></div></div>
+      <div class="seatmap" id="seatmap"></div>
+      <div class="legend" id="legend"></div>
+      <p class="seat-hint">Bấm vào ghế để <b>giữ ngay</b> (tối đa 8 ghế) – người khác thấy ghế chuyển vàng tức thì. Bấm lại ghế của bạn để bỏ.</p>
+    </section>
+
+    <aside class="panel summary">
+      <h3 id="sumTitle">Ghế đã chọn</h3>
+      <div id="needLogin" class="msg info" hidden></div>
+      <div class="seat-chips" id="seatChips"><span class="faint small">Chưa chọn ghế nào</span></div>
+      <div class="timer" id="timerBox" hidden>
+        <div><div class="tiny muted">Giữ ghế còn</div><div class="countdown" id="countdown">05:00</div></div>
+        <div class="bar"><i id="timerBar" style="width:100%"></i></div>
+      </div>
+      <div id="breakdown"></div>
+      <div class="total"><span class="muted">Tổng cộng</span><b id="total">0 đ</b></div>
+      <div class="stack" style="margin-top:16px">
+        <button id="btnPay" class="block lg" disabled>Thanh toán</button>
+        <button id="btnRelease" class="ghost block small" disabled>Bỏ chọn tất cả</button>
+      </div>
+      <div id="msg"></div>
+      <div id="ticket"></div>
+      <details class="tech-info">
+        <summary>Thông tin hệ thống phân tán</summary>
+        <div class="row"><span>WebSocket nối với</span><b id="sockServer">–</b></div>
+        <div class="row"><a href="#" id="btnDup">Thử gửi trùng thanh toán 2 lần (kịch bản D6)</a></div>
+      </details>
+    </aside>
+  </div>
+</main>
+
+<script src="/socket.io/socket.io.js"></script>
+<script src="/assets/app.js"></script>
+<script>
+  App.header();
+  const showtimeId = Number(new URLSearchParams(location.search).get('showtime') || 1);
+  const holdStoreKey = `hold:${showtimeId}:${App.userId || 'guest'}`;
+  const MAX_SEATS = 8;
+  const $ = (id) => document.getElementById(id);
+  $('backLink').innerHTML = `${App.icon('back', 'sm')}Lịch chiếu`;
+
+  let showtime = null;
+  const seats = new Map();          // seatId → {id,label,type,status,row,col}
+  const seatEls = new Map();        // seatId → <button>
+  const pendingSeats = new Set();   // ghế đang chờ server trả lời
+  // Lượt giữ của mình: { holdToken, seatIds, deadline, idemKey, total }
+  // Hạng mục 4: deadline = giờ MÁY NÀY + số mili giây còn lại do server tính theo đồng hồ Redis
+  // (ttlMs). Không dùng giờ tuyệt đối của server, vì đồng hồ máy khách có thể lệch vài phút.
+  let hold = JSON.parse(sessionStorage.getItem(holdStoreKey) || 'null');
+  let paying = false;
+
+  const label = (id) => seats.get(id)?.label ?? id;
+  const priceOf = (s) => (s.type === 'vip' ? showtime.vipPrice : showtime.price);
+  const isMine = (id) => !!hold && hold.seatIds.includes(id);
+  function setHold(h) {
+    hold = h && h.seatIds.length ? h : null;
+    if (hold) sessionStorage.setItem(holdStoreKey, JSON.stringify(hold));
+    else sessionStorage.removeItem(holdStoreKey);
+  }
+  const msg = (text, kind = 'info') => App.msg('msg', text, kind);
+
+  // ---------- Vẽ sơ đồ ghế ----------
+  async function loadSeatMap() {
+    const data = await App.api(`/showtimes/${showtimeId}/seats`);
+    showtime = data.showtime;
+    document.title = `${showtime.movie.title} – Chọn ghế`;
+    $('head').innerHTML = `${App.poster(showtime.movie, { small: true })}
+      <div><h1>${App.esc(showtime.movie.title)}</h1>
+        <div class="chips">
+          <span class="chip">${App.icon('calendar', 'sm')}${App.date(showtime.startAt)}</span>
+          <span class="chip">${App.icon('clock', 'sm')}${App.hm(showtime.startAt)} – ${App.hm(showtime.endAt)}</span>
+          <span class="chip">${App.icon('pin', 'sm')}${App.esc(showtime.room)}</span>
+        </div></div>
+      <div class="steps"><span class="st on"><i>1</i>Chọn ghế</span><span class="bar"></span><span class="st ${paying ? 'on' : ''}"><i>2</i>Thanh toán</span><span class="bar"></span><span class="st"><i>3</i>Nhận vé</span></div>`;
+    $('legend').innerHTML = `
+      <span><i style="background:var(--free)"></i>Thường · ${App.money(showtime.price)}</span>
+      <span><i style="background:#3f3566"></i>VIP · ${App.money(showtime.vipPrice)}</span>
+      <span><i style="background:var(--mine)"></i>Của bạn</span>
+      <span><i style="background:var(--held)"></i>Đang có người giữ</span>
+      <span><i style="background:rgba(229,72,77,.55)"></i>Đã bán</span>
+      <span><i style="border:1px dashed var(--border-strong)"></i>Ghế hỏng</span>`;
+    if (showtime.status === 'cancelled') App.msg('notice', 'Suất chiếu này đã bị hủy.', 'err');
+    else if (!showtime.bookable) App.msg('notice', 'Suất chiếu này đã ngừng bán vé (sắp chiếu hoặc đã chiếu).', 'warn');
+    seats.clear();
+    data.seats.forEach((s) => seats.set(s.id, s));
+    // Chỉ giữ lại những ghế mà server xác nhận vẫn đang thuộc về mình
+    if (hold && !paying) setHold({ ...hold, seatIds: hold.seatIds.filter((id) => seats.get(id)?.status === 'mine') });
+    if (seatEls.size === 0) buildGrid(data);
+    seats.forEach((_, id) => paint(id));
+    refreshSummary();
+  }
+
+  // Lưới đủ hàng × cột của phòng; ô không có ghế là lối đi
+  function buildGrid({ showtime: st, seats: list }) {
+    const byPos = new Map(list.map((s) => [`${s.rowIndex}:${s.col}`, s]));
+    for (let r = 0; r < st.rows; r++) {
+      const rowEl = document.createElement('div');
+      rowEl.className = 'seatrow';
+      const L = String.fromCharCode(65 + r);
+      rowEl.innerHTML = `<span class="rowlabel">${L}</span>`;
+      for (let c = 1; c <= st.cols; c++) {
+        const s = byPos.get(`${r}:${c}`);
+        const b = document.createElement('button');
+        if (!s) { b.className = 'seat gap'; b.disabled = true; rowEl.append(b); continue; }
+        b.className = 'seat';
+        b.textContent = s.col;
+        b.addEventListener('click', () => onSeatClick(s.id));
+        seatEls.set(s.id, b);
+        rowEl.append(b);
+      }
+      rowEl.insertAdjacentHTML('beforeend', `<span class="rowlabel">${L}</span>`);
+      $('seatmap').append(rowEl);
+    }
+    fitSeats();
+  }
+
+  // Ghế tự co lại cho vừa chiều ngang (điện thoại)
+  function fitSeats() {
+    if (!showtime) return;
+    const map = $('seatmap');
+    const avail = map.parentElement.clientWidth - 36 - 2 * 24;
+    const gap = avail < 420 ? 3 : 6;
+    const size = Math.max(16, Math.min(36, Math.floor((avail - (showtime.cols - 1) * gap) / showtime.cols)));
+    map.style.setProperty('--seat', `${size}px`);
+    map.style.setProperty('--gap', `${gap}px`);
+  }
+  addEventListener('resize', fitSeats);
+
+  function paint(id, flash = false) {
+    const s = seats.get(id), el = seatEls.get(id);
+    if (!s || !el) return;
+    const mine = isMine(id) && s.status !== 'sold';
+    el.className = 'seat' + (s.type === 'vip' ? ' vip' : '')
+      + (s.status === 'broken' ? ' broken' : s.status === 'sold' ? ' sold' : mine ? ' mine' : s.status === 'held' ? ' held' : '')
+      + (pendingSeats.has(id) ? ' selected' : '');
+    el.disabled = ['sold', 'broken'].includes(s.status) || (s.status === 'held' && !mine);
+    el.title = `${s.label}${s.type === 'vip' ? ' (VIP)' : ''}` + (s.status === 'broken' ? ' – ghế hỏng' : s.status === 'held' && !mine ? ' – có người đang giữ' : mine ? ' – bấm để bỏ' : s.status === 'sold' ? ' – đã bán' : ` – ${App.money(priceOf(s))}`);
+    if (flash) { el.classList.remove('flash'); void el.offsetWidth; el.classList.add('flash'); }
+  }
+
+  function refreshSummary() {
+    const ids = hold ? hold.seatIds : [];
+    $('seatChips').innerHTML = ids.length
+      ? ids.map((id) => { const s = seats.get(id); return `<span class="seat-chip ${s?.type === 'vip' ? 'vip' : ''}">${App.esc(label(id))}${paying ? '' : `<button data-rm="${id}" title="Bỏ ghế">${App.icon('x', 'sm')}</button>`}</span>`; }).join('')
+      : '<span class="faint small">Chưa chọn ghế nào</span>';
+    $('seatChips').querySelectorAll('[data-rm]').forEach((b) => b.addEventListener('click', () => onSeatClick(Number(b.dataset.rm))));
+    const std = ids.filter((id) => seats.get(id)?.type !== 'vip').length, vip = ids.length - std;
+    $('breakdown').innerHTML = ids.length && showtime ? `
+      ${std ? `<div class="line"><span>${std} × ghế thường</span><span>${App.money(std * showtime.price)}</span></div>` : ''}
+      ${vip ? `<div class="line"><span>${vip} × ghế VIP</span><span>${App.money(vip * showtime.vipPrice)}</span></div>` : ''}` : '';
+    const total = ids.reduce((t, id) => t + (seats.get(id) ? priceOf(seats.get(id)) : 0), 0);
+    $('total').textContent = App.money(total);
+    $('btnPay').innerHTML = paying ? '<span class="spinner"></span>Đang thanh toán…' : ids.length ? `Thanh toán ${App.money(total)}` : 'Thanh toán';
+    $('btnPay').disabled = !hold || paying;
+    $('btnRelease').disabled = !hold || paying;
+    $('timerBox').hidden = !hold || paying;
+  }
+
+  // Các lần bấm được xử lý LẦN LƯỢT (không song song) để mọi ghế vào cùng một lượt giữ
+  let queue = Promise.resolve();
+  const enqueue = (fn) => { queue = queue.then(fn).catch(() => {}); };
+
+  function onSeatClick(id) {
+    if (!App.user) { showNeedLogin(); return; }
+    if (showtime && !showtime.bookable) { msg('Suất chiếu này không còn bán vé.', 'err'); return; }
+    if (paying) { msg('Đơn đang thanh toán, không đổi ghế được.'); return; }
+    if (pendingSeats.has(id)) return;
+    const s = seats.get(id);
+    if (isMine(id)) return enqueue(() => releaseOne(id));
+    if (s.status !== 'free') return;
+    if ((hold ? hold.seatIds.length : 0) + pendingSeats.size >= MAX_SEATS) { msg(`Chỉ được giữ tối đa ${MAX_SEATS} ghế`, 'err'); return; }
+    pendingSeats.add(id); paint(id);
+    enqueue(() => holdOne(id));
+  }
+
+  async function holdOne(id) {
+    try {
+      const r = await App.api(`/showtimes/${showtimeId}/holds`, {
+        method: 'POST', body: { seatIds: [id], holdToken: hold?.holdToken },
+      });
+      const sameHold = hold && hold.holdToken === r.holdToken;
+      setHold({ holdToken: r.holdToken, seatIds: r.seatIds, deadline: Date.now() + r.ttlMs,
+        idemKey: sameHold ? hold.idemKey : crypto.randomUUID(), total: (r.holdTtl || 300) * 1000 });
+      r.seatIds.forEach((sid) => Object.assign(seats.get(sid), { status: 'mine' }));
+      msg('');
+    } catch (err) {
+      msg(`${App.esc(err.message)} <span class="faint">(${App.lastServer || '?'})</span>`, 'err');
+      if (err.status === 409) await loadSeatMap();
+    } finally {
+      pendingSeats.delete(id);
+      paint(id, true);
+      refreshSummary();
+    }
+  }
+
+  async function releaseOne(id) {
+    pendingSeats.add(id); paint(id);
+    try {
+      const r = await App.api(`/holds/${hold.holdToken}/seats/${id}`, { method: 'DELETE' });
+      setHold(r.holdToken ? { ...hold, seatIds: r.seatIds, deadline: Date.now() + r.ttlMs } : null);
+      Object.assign(seats.get(id), { status: 'free' });
+    } catch (err) {
+      msg(App.esc(err.message), 'err');
+      await loadSeatMap();
+    } finally {
+      pendingSeats.delete(id);
+      paint(id);
+      refreshSummary();
+    }
+  }
+
+  $('btnRelease').addEventListener('click', () => enqueue(async () => {
+    const ids = hold.seatIds;
+    try { await App.api(`/holds/${hold.holdToken}`, { method: 'DELETE' }); } catch { /* đã hết hạn cũng không sao */ }
+    ids.forEach((id) => Object.assign(seats.get(id), { status: 'free' }));
+    setHold(null);
+    ids.forEach((id) => paint(id));
+    refreshSummary();
+  }));
+
+  // ---------- Thanh toán ----------
+  function pay() {
+    return App.api('/bookings', {
+      method: 'POST', body: { holdToken: hold.holdToken }, headers: { 'Idempotency-Key': hold.idemKey },
+    });
+  }
+
+  $('btnPay').addEventListener('click', () => enqueue(async () => {
+    paying = true; refreshSummary();
+    try {
+      const b = await pay();
+      msg(`Đơn đã vào hàng đợi thanh toán <span class="faint">(${b.servedBy} nhận)</span>. Vui lòng chờ trong giây lát…`, 'info');
+      waitForResult(b.id);
+    } catch (err) {
+      paying = false;
+      msg(App.esc(err.message), 'err');
+      if (err.status === 409) { setHold(null); await loadSeatMap(); }
+      refreshSummary();
+    }
+  }));
+
+  // Gửi 2 request thanh toán cùng lúc với CÙNG Idempotency-Key → server chỉ tạo 1 đơn
+  $('btnDup').addEventListener('click', (e) => {
+    e.preventDefault();
+    if (!hold) { msg('Hãy chọn ghế trước rồi mới thử gửi trùng.', 'err'); return; }
+    enqueue(async () => {
+      paying = true; refreshSummary();
+      const results = await Promise.allSettled([pay(), pay()]);
+      const ok = results.filter((r) => r.status === 'fulfilled').map((r) => r.value);
+      const ids = [...new Set(ok.map((b) => b.id))];
+      msg(`Đã gửi 2 request cùng Idempotency-Key → server trả về <b>${ids.length}</b> đơn duy nhất (${ids.map((i) => i.slice(0, 8)).join(', ')}).`, 'ok');
+      if (ids[0]) waitForResult(ids[0]); else { paying = false; refreshSummary(); }
+    });
+  });
+
+  let waitingFor = null;
+  async function waitForResult(bookingId) {
+    waitingFor = bookingId;
+    // Kết quả thường đến qua WebSocket (booking_result); poll để dự phòng
+    for (let i = 0; i < 60 && waitingFor === bookingId; i++) {
+      await new Promise((r) => setTimeout(r, 1500));
+      if (waitingFor !== bookingId) return;
+      try {
+        const b = await App.api(`/bookings/${bookingId}`);
+        if (b.status !== 'PENDING') return showResult(b);
+      } catch { /* thử lại */ }
+    }
+  }
+
+  async function showResult(b) {
+    const id = b.bookingId || b.id;
+    if (waitingFor !== id) return;
+    waitingFor = null;
+    const full = b.tickets ? b : await App.api(`/bookings/${id}`);
+    paying = false;
+    if (full.status === 'PAID') {
+      msg('');
+      $('ticket').innerHTML = `<div class="ticket-success">
+        ${App.icon('check', 'lg')}<h3 style="margin:6px 0 0">Đặt vé thành công!</h3>
+        <div class="muted small">Ghế ${full.tickets.join(', ')} · ${App.money(full.total)}</div>
+        <div class="code">${full.code}</div>
+        <a class="btn block" href="/ticket.html?id=${full.id}">${App.icon('ticket', 'sm')}Xem vé + mã QR</a></div>`;
+      App.toast(`Đặt vé thành công – mã ${full.code}`);
+    } else {
+      msg(`Đặt vé thất bại: ${App.esc(full.error)}`, 'err');
+    }
+    setHold(null);
+    await loadSeatMap();
+  }
+
+  // ---------- Đồng hồ đếm ngược (chung cho mọi ghế trong lượt giữ) ----------
+  setInterval(() => {
+    if (!hold || paying) return;
+    const leftMs = Math.max(0, (hold.deadline || 0) - Date.now());
+    const left = Math.round(leftMs / 1000);
+    $('countdown').textContent = `${String(Math.floor(left / 60)).padStart(2, '0')}:${String(left % 60).padStart(2, '0')}`;
+    $('timerBar').style.width = `${Math.min(100, (leftMs / (hold.total || 300000)) * 100)}%`;
+    if (left === 0) {
+      msg('Hết thời gian giữ ghế, ghế đã được nhả cho người khác.', 'err');
+      setHold(null);
+      loadSeatMap();
+    }
+  }, 500);
+
+  // ---------- Realtime ----------
+  const socket = App.socket();
+  socket.on('connect', () => { socket.emit('join_showtime', showtimeId); loadSeatMap(); });
+  socket.on('hello', ({ server }) => { $('sockServer').textContent = server; });
+  socket.on('disconnect', () => { $('sockServer').textContent = 'mất kết nối, đang nối lại…'; });
+
+  socket.on('seats_held', (e) => {
+    const mineEvt = e.userId === App.userId;
+    e.seatIds.forEach((id) => {
+      const s = seats.get(id);
+      if (s && !(mineEvt && isMine(id))) Object.assign(s, { status: mineEvt ? 'mine' : 'held' });
+      paint(id, !mineEvt);
+    });
+  });
+  socket.on('seats_released', (e) => {
+    e.seatIds.forEach((id) => {
+      const s = seats.get(id);
+      if (s && (s.status !== 'sold' || e.reason === 'cancelled')) Object.assign(s, { status: 'free' });
+      if (isMine(id) && !paying) setHold({ ...hold, seatIds: hold.seatIds.filter((x) => x !== id) });
+      paint(id, true);
+    });
+    refreshSummary();
+  });
+  socket.on('seats_sold', (e) => {
+    e.seatIds.forEach((id) => { Object.assign(seats.get(id) || {}, { status: 'sold' }); paint(id, true); });
+  });
+  socket.on('seats_reset', () => { setHold(null); loadSeatMap(); });
+  socket.on('showtime_cancelled', () => { App.msg('notice', 'Suất chiếu này vừa bị hủy. Vé đã mua sẽ được hoàn tiền.', 'err'); loadSeatMap(); });
+  socket.on('booking_result', (r) => showResult(r));
+
+  function showNeedLogin() {
+    $('needLogin').hidden = false;
+    $('needLogin').innerHTML = `<div>Hãy <a href="/login.html?next=${encodeURIComponent(location.pathname + location.search)}">đăng nhập</a> để chọn ghế.</div>`;
+  }
+  if (!App.user) showNeedLogin();
+  setInterval(() => { if (!paying && pendingSeats.size === 0) loadSeatMap().catch(() => {}); }, 30000); // đồng bộ lại định kỳ
+</script>
+</body>
+</html>

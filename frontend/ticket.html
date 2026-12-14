@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Vé điện tử – CinemaDS</title>
+  <link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+<main style="max-width:900px">
+  <a class="back" href="/my-tickets.html" id="back"></a>
+  <div id="content"><div class="skeleton" style="height:320px"></div></div>
+</main>
+<script src="/socket.io/socket.io.js"></script>
+<script src="/assets/app.js"></script>
+<script>
+  if (App.requireLogin()) {
+    App.header();
+    document.getElementById('back').innerHTML = `${App.icon('back', 'sm')}Vé của tôi`;
+    const id = new URLSearchParams(location.search).get('id');
+    const box = document.getElementById('content');
+
+    async function load(note = '') {
+      try {
+        const b = await App.api(`/me/bookings/${id}`);
+        const movie = { id: b.movieId, title: b.movie, genre: b.genre, posterUrl: b.posterUrl };
+        const validTickets = b.tickets.filter((t) => t.qr);
+        box.innerHTML = `
+          <div class="eticket">
+            <div class="top" style="--pg:${App.posterGradient(movie)}">
+              ${App.poster(movie)}
+              <div>
+                <div style="margin-bottom:10px">${App.statusBadge(b.status)}</div>
+                <h1>${App.esc(b.movie)}</h1>
+                <div class="muted">${App.esc(b.customer.fullName)} · đặt lúc ${App.time(b.createdAt)}</div>
+              </div>
+              ${b.code ? `<div class="code-box"><div class="k">Mã đặt vé</div><div class="code">${b.code}</div></div>` : ''}
+            </div>
+            <div class="cut"></div>
+            <div class="details">
+              <div><div class="k">Ngày</div><div class="v">${App.date(b.startAt)}</div></div>
+              <div><div class="k">Giờ chiếu</div><div class="v">${App.hm(b.startAt)} – ${App.hm(b.endAt)}</div></div>
+              <div><div class="k">Phòng</div><div class="v">${App.esc(b.room)}</div></div>
+              <div><div class="k">Ghế</div><div class="v">${b.seats.map(App.esc).join(', ')}</div></div>
+              <div><div class="k">Tổng tiền</div><div class="v">${App.money(b.total)}</div></div>
+            </div>
+            <div class="foot">
+              ${b.cancelledAt ? `<div class="msg info">${App.icon('alert', 'sm')}<div>Đã hủy lúc ${App.time(b.cancelledAt)} (${App.esc(b.cancelReason || '')}). Tiền đã được hoàn.</div></div>` : ''}
+              ${b.status === 'CANCELLING' ? `<div class="msg warn">${App.icon('refresh', 'sm')}<div>Đang hoàn tiền… trang sẽ tự cập nhật.</div></div>` : ''}
+              ${b.error ? `<div class="msg err">${App.icon('alert', 'sm')}<div>${App.esc(b.error)}</div></div>` : ''}
+              <div id="msg">${note}</div>
+              ${b.status === 'PAID' ? `
+                <div class="row" style="justify-content:space-between">
+                  <span class="muted small">${b.canCancel
+                    ? `Bạn có thể hủy vé tới <b>${App.time(b.cancelDeadline)}</b> và được hoàn 100%.`
+                    : 'Đã quá hạn hủy (2 giờ trước giờ chiếu) hoặc vé đã được soát.'}</span>
+                  <button class="danger" id="cancel" ${b.canCancel ? '' : 'disabled'}>${App.icon('x', 'sm')}Hủy vé và hoàn tiền</button>
+                </div>` : ''}
+            </div>
+          </div>
+          ${validTickets.length ? `
+            <div class="panel-title"><h3>Mã QR vào rạp</h3><span class="muted small">Mỗi ghế một mã</span></div>
+            <div class="qr-list">${validTickets.map((t) => `
+              <div class="qr-item ${t.checkedInAt ? 'used' : ''}">
+                ${t.checkedInAt ? `<span class="used-tag">Đã vào ${App.hm(t.checkedInAt)}</span>` : ''}
+                <div class="seat-label">Ghế<b>${App.esc(t.seat)}</b></div>
+                ${t.qr}
+                <div style="font-weight:600">${App.money(t.price)}</div>
+                <div class="code-text">${App.esc(t.qrText)}</div>
+              </div>`).join('')}</div>` : ''}`;
+        document.getElementById('cancel')?.addEventListener('click', async () => {
+          if (!confirm('Hủy toàn bộ vé của đơn này và hoàn tiền?')) return;
+          try {
+            await App.api(`/me/bookings/${id}/cancel`, { method: 'POST' });
+            load();
+          } catch (err) { App.msg('msg', App.esc(err.message), 'err'); }
+        });
+      } catch (err) {
+        App.msg(box, App.esc(err.message), 'err');
+      }
+    }
+    load();
+    App.socket().on('booking_result', (r) => {
+      if (r.bookingId !== id) return;
+      if (r.status === 'CANCELLED') App.toast('Đã hủy vé và hoàn tiền thành công.');
+      if (r.status === 'REFUND_FAILED') App.toast('Hoàn tiền gặp lỗi, quản trị viên sẽ xử lý.', 'err');
+      load();
+    });
+  }
+</script>
+</body>
+</html>

@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Soát vé – CinemaDS</title>
+  <link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+<main>
+  <div class="page-head">
+    <div><h1>Soát vé</h1><p>Quét mã QR trên vé của khách. Mỗi vé chỉ vào được một lần, kể cả khi nhiều cửa quét cùng lúc.</p></div>
+    <div class="chips"><span class="chip">Hợp lệ: <b id="cOk">0</b></span><span class="chip">Từ chối: <b id="cBad">0</b></span></div>
+  </div>
+  <div class="scanner">
+    <section class="panel">
+      <div class="panel-title"><h3>Quét mã</h3><button class="secondary small" id="camBtn"></button></div>
+      <div id="reader"><span class="faint small" id="readerHint">Camera đang tắt</span></div>
+      <form id="manual" class="row" style="margin-top:14px">
+        <div class="input-icon" style="flex:1"><span id="kIcon"></span><input id="code" placeholder="Hoặc dán mã vé: CDS1.123.xxxxx" autocomplete="off"></div>
+        <button>Kiểm tra</button>
+      </form>
+      <p class="faint tiny" style="margin:10px 0 0">Camera chỉ chạy khi mở trang qua <code>localhost</code> hoặc HTTPS, và cần Internet để tải thư viện quét. Trên điện thoại trong mạng LAN, dùng ô nhập mã.</p>
+    </section>
+    <section>
+      <div id="result"><div class="scan-idle"><div id="idleIcon"></div><div>Đang chờ quét vé…</div></div></div>
+      <div class="panel" style="margin-top:18px">
+        <div class="panel-title"><h3>Vừa soát</h3></div>
+        <div class="log" id="log"><div class="faint">Chưa có lượt soát nào.</div></div>
+      </div>
+    </section>
+  </div>
+</main>
+<script src="/assets/app.js"></script>
+<script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+<script>
+  if (App.requireLogin('staff', 'admin')) {
+    App.header();
+    const $ = (id) => document.getElementById(id);
+    $('kIcon').outerHTML = App.icon('ticket');
+    $('idleIcon').innerHTML = App.icon('scan', 'lg');
+    const camLabel = (on) => { $('camBtn').innerHTML = `${App.icon(on ? 'x' : 'camera', 'sm')}${on ? 'Tắt camera' : 'Bật camera'}`; };
+    camLabel(false);
+    let busy = false, lastCode = '', lastAt = 0, nOk = 0, nBad = 0, first = true;
+
+    const RESULT = {
+      OK: ['ok', 'MỜI VÀO'], USED: ['bad', 'VÉ ĐÃ DÙNG'], INVALID: ['bad', 'VÉ GIẢ'],
+      NOT_FOUND: ['bad', 'KHÔNG CÓ VÉ'], CANCELLED: ['bad', 'VÉ ĐÃ HỦY'],
+      TOO_EARLY: ['warn', 'CHƯA TỚI GIỜ'], EXPIRED: ['warn', 'SUẤT ĐÃ KẾT THÚC'],
+    };
+
+    async function check(code) {
+      code = code.trim();
+      if (!code || busy) return;
+      // Camera đọc liên tục: bỏ qua cùng một mã trong 3 giây
+      if (code === lastCode && Date.now() - lastAt < 3000) return;
+      lastCode = code; lastAt = Date.now(); busy = true;
+      let data, result;
+      try {
+        data = await App.api('/checkin', { method: 'POST', body: { code } });
+        result = data.result;
+      } catch (err) {
+        data = err.data || {}; result = data.result || 'INVALID';
+        data.error = err.message;
+      } finally { busy = false; }
+      const [cls, title] = RESULT[result] || ['bad', 'LỖI'];
+      if (result === 'OK') nOk++; else nBad++;
+      $('cOk').textContent = nOk; $('cBad').textContent = nBad;
+      const t = data.ticket;
+      $('result').innerHTML = `<div class="scan-result ${cls}">
+        ${App.icon(cls === 'ok' ? 'check' : 'alert', 'lg')}
+        <div class="big">${title}</div>
+        ${t ? `<div class="muted small">Ghế</div><div class="seat-big">${App.esc(t.seat)}</div>
+               <div style="font-size:17px;font-weight:600">${App.esc(t.movie)}</div>
+               <div class="muted">${App.esc(t.room)} · ${App.time(t.startAt)}</div>
+               <div class="muted small" style="margin-top:6px">Khách: ${App.esc(t.customer)} · mã đơn ${App.esc(t.bookingCode || '')}</div>
+               ${t.checkedInAt && result === 'USED' ? `<div style="margin-top:6px">Đã vào lúc <b>${App.hm(t.checkedInAt)}</b></div>` : ''}` : ''}
+        ${result !== 'OK' && data.error ? `<div style="margin-top:10px">${App.esc(data.error)}</div>` : ''}
+        <div class="faint tiny" style="margin-top:12px">Bản Booking xử lý: ${App.lastServer || '?'}</div></div>`;
+      if (first) { $('log').innerHTML = ''; first = false; }
+      const d = document.createElement('div');
+      d.innerHTML = `<span class="faint">${new Date().toLocaleTimeString('vi-VN')}</span> <b style="color:${cls === 'ok' ? 'var(--ok)' : cls === 'warn' ? 'var(--warn)' : 'var(--bad)'}">${title}</b> ${t ? `ghế ${App.esc(t.seat)} – ${App.esc(t.movie)}` : ''}`;
+      $('log').prepend(d);
+    }
+
+    $('manual').addEventListener('submit', (e) => { e.preventDefault(); lastCode = ''; check($('code').value); $('code').select(); });
+
+    let scanner = null;
+    $('camBtn').addEventListener('click', async () => {
+      if (scanner) { await scanner.stop().catch(() => {}); scanner = null; camLabel(false); $('reader').innerHTML = '<span class="faint small">Camera đang tắt</span>'; return; }
+      if (!window.Html5Qrcode) return App.toast('Không tải được thư viện quét QR (cần Internet). Dùng ô nhập mã.', 'err');
+      $('reader').innerHTML = '';
+      scanner = new Html5Qrcode('reader');
+      try {
+        await scanner.start({ facingMode: 'environment' }, { fps: 10, qrbox: 240 }, (text) => check(text));
+        camLabel(true);
+      } catch (err) {
+        scanner = null;
+        $('reader').innerHTML = '<span class="faint small">Camera đang tắt</span>';
+        App.toast(`Không mở được camera: ${App.esc(err.message || err)}`, 'err');
+      }
+    });
+  }
+</script>
+</body>
+</html>

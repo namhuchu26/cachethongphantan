@@ -1,0 +1,60 @@
+# BẢN CỤM (giai đoạn 4): mỗi máy có một Nginx, upstream gồm Booking Server của CẢ 3 máy.
+# Trình duyệt vào máy nào cũng được; máy nào chết thì Nginx của máy còn lại bỏ qua nó.
+# File mẫu: image nginx thay ${M1}, ${M2}, ${M3} (địa chỉ 3 máy) lúc khởi động.
+upstream booking {
+    zone booking 64k;
+    # 3 lần lỗi liên tiếp trong 5 giây → tạm coi server đã chết, 5 giây sau thử lại
+    server ${M1}:3000 max_fails=3 fail_timeout=5s;
+    server ${M2}:3000 max_fails=3 fail_timeout=5s;
+    server ${M3}:3000 max_fails=3 fail_timeout=5s;
+    # giữ sẵn kết nối tới server (không mở TCP mới cho mỗi request) → chịu tải tốt hơn
+    keepalive 64;
+    # Kết nối rảnh tới server được bỏ sau 4 giây: khi một Booking Server đang tắt êm (S4),
+    # Nginx tự bỏ các kết nối cũ trước khi server đó buộc phải thoát (10 giây)
+    keepalive_timeout 4s;
+}
+
+server {
+    listen 8080;
+    root /usr/share/nginx/html;
+
+    # Trang tĩnh (frontend)
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+
+    # Poster phim upload tối đa 2 MB (F4)
+    client_max_body_size 3m;
+
+    # REST API: nếu server không kết nối được thì thử server kế tiếp (chịu lỗi).
+    # Chỉ chuyển khi LỖI KẾT NỐI / quá hạn – KHÔNG chuyển khi server trả 502/503: 503 ở đây nghĩa là
+    # "cả cụm đang chuyển đổi" (vd. PostgreSQL đang bầu bản chính), không phải server đó hỏng. Nếu coi
+    # 503 là hỏng, sau 3 lần Nginx loại cả 3 server và trả 502 "no live upstreams" (đo được ở D10).
+    location /api/ {
+        proxy_pass http://booking;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_next_upstream error timeout;
+        proxy_connect_timeout 1s;
+        # Dài hơn mọi thời gian chờ của ứng dụng (Redis failover ~15 s, PostgreSQL 8 s rồi trả 503):
+        # Nginx hết hạn trước thì nó coi server là hỏng → loại dần cả 3 server (đo ở D11).
+        proxy_read_timeout 30s;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        # Giai đoạn 4 – correlation ID: mã duy nhất cho mỗi request, đi theo đơn qua mọi thành phần
+        proxy_set_header X-Request-Id $request_id;
+        add_header X-Upstream $upstream_addr always;
+        add_header X-Nginx ${NODE_NAME} always;            # máy có Nginx đã nhận request
+    }
+
+    # Socket.IO (WebSocket). Client chỉ dùng transport websocket nên không cần sticky session.
+    location /socket.io/ {
+        proxy_pass http://booking;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_connect_timeout 1s;
+        proxy_read_timeout 1h;
+    }
+}

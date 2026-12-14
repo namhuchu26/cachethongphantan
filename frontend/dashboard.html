@@ -1,0 +1,309 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Vận hành – CinemaDS</title>
+  <link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+<main class="wide">
+  <div class="page-head">
+    <div><h1>Vận hành hệ thống</h1><p>Số liệu đọc từ Redis, PostgreSQL, RabbitMQ qua API, cập nhật mỗi giây. Lần gần nhất do <b id="answeredBy">–</b> trả lời.</p></div>
+    <a class="btn secondary" href="/admin.html">Về trang quản trị</a>
+  </div>
+
+  <div class="panel-title"><h3>Booking Server</h3><span class="faint small">Thử tắt một bản (bản một máy: <code>docker stop booking-2</code> · bản cụm: <code>docker stop cds-may2-booking</code>) → thẻ chuyển đỏ sau tối đa 6 giây</span></div>
+  <div class="cards" id="servers"></div>
+
+  <div class="panel-title"><h3>Payment Worker &amp; Expiry Listener</h3><span class="faint small">Mỗi loại 2 bản · listener bầu leader bằng lease trên Redis (★ = leader) · thử <code>docker kill</code> leader → bản kia lên thay sau ≤ 10 giây</span></div>
+  <div class="cards" id="nodes"></div>
+
+  <div class="panel-title"><h3>Hạ tầng dữ liệu</h3><span class="faint small">Redis: 1 master + 2 replica, 3 Sentinel bầu master mới · RabbitMQ: 3 nút, quorum queue (Raft) · PostgreSQL (bản cụm): Patroni + etcd · kịch bản: <code>node scenarios/run-all.mjs</code> · biểu đồ theo thời gian: Grafana <code>http://localhost:3300</code></span></div>
+  <div class="cards" id="infra"></div>
+
+  <section class="panel" id="clusterPanel" hidden>
+    <div class="panel-title"><h3>Bản đồ cụm 3 máy</h3><span class="faint small">Mỗi máy chạy một thành viên của mọi cụm · thử <code>node cluster/cum.mjs mat-mang 1</code> (cắt mạng máy 1) hoặc <code>may-chet 2</code></span></div>
+    <div class="table-wrap"><table class="list" id="clusterMap"></table></div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-title"><h3>Điều khiển demo</h3></div>
+    <div class="row" style="gap:28px">
+      <label class="switch"><input type="checkbox" id="lock"><span class="track"></span><span id="lockText">Khóa phân tán</span></label>
+      <div class="row">
+        <span class="muted">Thời gian giữ ghế</span>
+        <input id="ttl" type="number" min="10" max="3600" style="width:90px"> <span class="muted">giây</span>
+        <button class="secondary small" id="saveTtl">Lưu</button>
+      </div>
+      <label class="switch"><input type="checkbox" id="fencing"><span class="track"></span><span id="fencingText">Ghim khóa + fencing</span></label>
+      <div class="row">
+        <span class="muted">Gia hạn khi thanh toán</span>
+        <input id="payExtend" type="number" min="5" max="600" style="width:80px"> <span class="muted">giây</span>
+        <button class="secondary small" id="savePayExtend">Lưu</button>
+      </div>
+      <div class="row">
+        <button class="danger small" id="chaos" title="Bản Booking nhận đơn kế tiếp sẽ thoát ngay sau khi ghi đơn vào database, trước khi gửi RabbitMQ">Làm sập bản Booking sau khi ghi đơn</button>
+      </div>
+      <div class="row">
+        <span class="muted">Suất chiếu</span>
+        <input id="st" type="number" min="1" value="1" style="width:70px">
+        <button class="danger small" id="reset">Reset suất chiếu</button>
+      </div>
+    </div>
+    <div id="ctlMsg"></div>
+  </section>
+
+  <div class="cards">
+    <div class="card"><div class="label">Giữ ghế thành công</div><div class="big" id="holdOk">0</div></div>
+    <div class="card"><div class="label">Bị từ chối (tranh chấp)</div><div class="big" id="holdConflict">0</div></div>
+    <div class="card"><div class="label">Vé còn hiệu lực</div><div class="big" id="sold">0</div></div>
+    <div class="card"><div class="label">Đơn PAID / FAILED / PENDING</div><div class="big" id="bookings">0</div></div>
+    <div class="card"><div class="label">Đang hủy / đã hủy / hoàn tiền lỗi</div><div class="big" id="cancels">0</div></div>
+    <div class="card"><div class="label">Hàng đợi payments</div><div class="big" id="queue">–</div><div class="sub" id="queueSub"></div></div>
+    <div class="card"><div class="label">Hàng đợi refunds</div><div class="big" id="rqueue">–</div></div>
+    <div class="card"><div class="label">Dead-letter (payments / refunds)</div><div class="big" id="dlq">–</div></div>
+    <div class="card"><div class="label">Outbox chưa gửi</div><div class="big" id="outbox">0</div><div class="sub" id="outboxSub"></div></div>
+    <div class="card"><div class="label">Bị giới hạn tốc độ (429)</div><div class="big" id="rateLimited">0</div><div class="sub">đếm chung trên Redis</div></div>
+    <div class="card"><div class="label">Ghế báo lại nhờ quét đối chiếu</div><div class="big" id="reconciled">0</div><div class="sub">tin hết hạn bị lỡ</div></div>
+  </div>
+
+  <div class="dash-grid">
+    <section class="panel">
+      <div class="panel-title"><h3>Sơ đồ ghế suất <span id="stLabel">1</span></h3><span class="faint small">vàng = đang giữ · đỏ = đã bán</span></div>
+      <div class="minimap" id="minimap"></div>
+      <p class="faint small" style="margin-top:14px">Chạy <code>node loadtest/rush.js</code> để xem 5.000 request tranh 100 ghế.</p>
+    </section>
+    <section class="panel">
+      <div class="panel-title"><h3>Sự kiện realtime</h3></div>
+      <p class="faint tiny" style="margin-top:-8px">Của suất chiếu đang chọn · chữ màu cam = thành phần đã phát sự kiện</p>
+      <div class="log" id="log" style="max-height:380px"></div>
+    </section>
+  </div>
+</main>
+
+<script src="/socket.io/socket.io.js"></script>
+<script src="/assets/app.js"></script>
+<script>
+  if (!App.requireLogin('admin')) throw new Error('cần quyền quản trị');
+  App.header();
+  const $ = (id) => document.getElementById(id);
+  let showtimeId = 1;
+  let seatEls = new Map();
+  const seatLabels = new Map();   // seatId → "F7"
+  const labels = (ids) => ids.map((id) => seatLabels.get(id) || id).join(', ');
+
+  function log(text) {
+    const d = document.createElement('div');
+    d.innerHTML = `<span class="muted">${new Date().toLocaleTimeString('vi-VN')}</span> ${text}`;
+    $('log').prepend(d);
+    while ($('log').children.length > 200) $('log').lastChild.remove();
+  }
+  const ago = (t) => { const s = Math.round((Date.now() - t) / 1000); return s < 60 ? `${s}s` : `${Math.round(s / 60)} phút`; };
+
+  async function refresh() {
+    try {
+      const s = await App.api('/admin/stats');
+      $('answeredBy').textContent = s.answeredBy;
+      $('servers').innerHTML = s.servers.map((v) => `
+        <div class="card ${v.alive ? 'alive' : 'dead'}">
+          <div class="row" style="justify-content:space-between"><b>${App.icon('server', 'sm')} ${v.name}</b>
+            <span class="badge ${v.alive ? 'ok' : 'bad'}">${v.alive ? 'SỐNG' : 'CHẾT'}</span></div>
+          <div class="big">${v.requests.toLocaleString('vi-VN')}</div>
+          <div class="sub">request · ${v.alive ? `chạy ${ago(v.startedAt)}` : 'không có nhịp tim'}</div>
+        </div>`).join('');
+      $('nodes').innerHTML = s.nodes.length ? s.nodes.map((v) => `
+        <div class="card alive">
+          <div class="row" style="justify-content:space-between"><b>${App.icon('server', 'sm')} ${v.name}</b>
+            <span class="badge ${v.leader ? 'warn' : 'ok'}">${v.kind === 'listener' ? (v.leader ? '★ LEADER' : 'dự phòng') : 'SỐNG'}</span></div>
+          <div class="sub">${v.kind === 'worker' ? 'Payment Worker' : 'Expiry Listener'} · chạy ${ago(v.startedAt)}</div>
+        </div>`).join('') : '<p class="faint">Không có worker/listener nào gửi nhịp tim.</p>';
+      renderInfra(s.infra || {}, s.queue);
+      renderCluster(s);
+      $('fencing').checked = s.settings.fencingEnabled;
+      $('fencingText').innerHTML = s.settings.fencingEnabled
+        ? 'Ghim khóa + fencing: <b style="color:var(--mine)">BẬT</b>'
+        : 'Ghim khóa + fencing: <b style="color:var(--sold)">TẮT</b> (chỉ còn UNIQUE)';
+      if (document.activeElement !== $('payExtend')) $('payExtend').value = s.settings.payExtend;
+      $('chaos').hidden = !s.chaosAllowed;
+      $('outbox').textContent = s.outbox.unpublished;
+      $('outboxSub').textContent = `relay đã gửi thay ${s.outbox.relayed} job`;
+      $('rateLimited').textContent = s.holds.rateLimited.toLocaleString('vi-VN');
+      $('reconciled').textContent = s.reconciled;
+      $('lock').checked = s.settings.lockEnabled;
+      $('lockText').innerHTML = s.settings.lockEnabled
+        ? 'Khóa phân tán: <b style="color:var(--mine)">BẬT</b>'
+        : 'Khóa phân tán: <b style="color:var(--sold)">TẮT</b> (cố ý gây lỗi đặt trùng)';
+      if (document.activeElement !== $('ttl')) $('ttl').value = s.settings.holdTtl;
+      $('holdOk').textContent = s.holds.ok.toLocaleString('vi-VN');
+      $('holdConflict').textContent = s.holds.conflicts.toLocaleString('vi-VN');
+      $('sold').textContent = s.ticketsSold;
+      $('bookings').textContent = `${s.bookings.paid} / ${s.bookings.failed} / ${s.bookings.pending}`;
+      $('cancels').textContent = `${s.bookings.cancelling} / ${s.bookings.cancelled} / ${s.bookings.refundFailed}`;
+      if (s.queue) {
+        $('queue').textContent = s.queue.pending;
+        $('queueSub').innerHTML = s.queue.consumers
+          ? `${s.queue.consumers} worker đang nghe`
+          : '<span style="color:var(--sold)">không có worker nào!</span>';
+        $('rqueue').textContent = s.queue.refundsPending;
+        $('dlq').textContent = `${s.queue.deadLetters} / ${s.queue.refundDeadLetters}`;
+      }
+    } catch (err) {
+      $('answeredBy').textContent = `lỗi: ${err.message}`;
+    }
+  }
+
+  // Giai đoạn 3: Redis (Sentinel) + RabbitMQ (quorum queue)
+  const dot = (ok) => `<span class="badge ${ok ? 'ok' : 'bad'}" style="padding:1px 8px">${ok ? 'sống' : 'chết'}</span>`;
+  function renderInfra({ redis, rabbitmq, postgres: pg }, queue) {
+    const cards = [];
+    if (redis) {
+      cards.push(`<div class="card ${redis.master ? 'alive' : 'dead'}">
+        <div class="row" style="justify-content:space-between"><b>${App.icon('server', 'sm')} Redis master</b>
+          <span class="badge warn">★ ${App.esc(redis.master || '?')}</span></div>
+        <div class="sub" style="margin-top:8px">${redis.nodes.map((n) => `${App.esc(n.host)} · ${n.role === 'master' ? '<b>master</b>' : 'replica'} ${dot(n.alive)}`).join('<br>')}</div>
+        <div class="sub">Sentinel sống: ${redis.sentinels.filter((x) => x.alive).length}/${redis.sentinels.length} · số lần failover (epoch): ${redis.epoch ?? '–'}</div>
+      </div>`);
+    }
+    if (rabbitmq) {
+      const q = rabbitmq.payments;
+      const running = rabbitmq.nodes.filter((n) => n.running).length;
+      cards.push(`<div class="card ${running >= 2 ? 'alive' : 'dead'}">
+        <div class="row" style="justify-content:space-between"><b>${App.icon('server', 'sm')} RabbitMQ</b>
+          <span class="badge ${running >= 2 ? 'ok' : 'bad'}">${running}/${rabbitmq.nodes.length} nút${running < 2 ? ' – MẤT ĐA SỐ' : ''}</span></div>
+        <div class="sub" style="margin-top:8px">${rabbitmq.nodes.map((n) => `${App.esc(n.name)} ${dot(n.running)}`).join(' &nbsp; ')}</div>
+        ${q ? `<div class="sub">Hàng đợi payments (${App.esc(q.type)}): leader <b>${App.esc(q.leader)}</b> · bản sao ${q.online.length}/${q.members.length} đang chạy</div>` : '<div class="sub">không đọc được hàng đợi payments</div>'}
+        ${queue?.connectedTo ? `<div class="sub">${App.esc($('answeredBy').textContent)} đang nối ${App.esc(queue.connectedTo)}</div>` : ''}
+      </div>`);
+    } else {
+      cards.push('<div class="card dead"><b>RabbitMQ</b><div class="sub">Không đọc được Management API của nút nào</div></div>');
+    }
+    if (pg) {
+      const leader = pg.members.find((m) => m.role === 'leader');
+      cards.push(`<div class="card ${leader ? 'alive' : 'dead'}">
+        <div class="row" style="justify-content:space-between"><b>${App.icon('server', 'sm')} PostgreSQL (Patroni)</b>
+          <span class="badge ${leader ? 'warn' : 'bad'}">${leader ? `★ ${App.esc(leader.name)}` : 'ĐANG BẦU LẠI'}</span></div>
+        <div class="sub" style="margin-top:8px">${pg.members.map((m) => `${App.esc(m.name)} · ${PG_ROLE[m.role] || App.esc(m.role)} · ${App.esc(m.state)}${m.lag ? ` · trễ ${m.lag} B` : ''}`).join('<br>')}</div>
+        <div class="sub">Timeline ${leader?.timeline ?? '–'} (tăng 1 mỗi lần đổi bản chính) · ${App.esc($('answeredBy').textContent)} đọc danh mục từ ${App.esc(pg.readsFrom)}</div>
+      </div>`);
+    }
+    $('infra').innerHTML = cards.join('');
+  }
+
+  // Giai đoạn 4: bản đồ cụm – vai trò của từng máy trong mọi cụm con
+  const PG_ROLE = { leader: '<b>bản chính</b>', sync_standby: 'bản phụ đồng bộ', replica: 'bản phụ' };
+  const machineOf = (name) => (String(name).match(/may\d+/) || [])[0];
+  function renderCluster(s) {
+    const pg = s.infra?.postgres;
+    if (!pg) { $('clusterPanel').hidden = true; return; }
+    $('clusterPanel').hidden = false;
+    const ms = ['may1', 'may2', 'may3'];
+    const cell = (ok, text) => `<span class="badge ${ok === null ? 'muted' : ok ? 'ok' : 'bad'}">${text}</span>`;
+    const rows = ms.map((m) => {
+      const bk = s.servers.find((x) => machineOf(x.name) === m);
+      const wk = s.nodes.find((x) => x.kind === 'worker' && machineOf(x.name) === m);
+      const ls = s.nodes.find((x) => x.kind === 'listener' && machineOf(x.name) === m);
+      const rd = s.infra.redis?.nodes.find((x) => x.host === m);
+      const rq = s.infra.rabbitmq?.nodes.find((x) => x.name === m);
+      const qLeader = s.infra.rabbitmq?.payments?.leader === m;
+      const pm = pg.members.find((x) => x.name === m);
+      return `<tr><td><b>${m}</b></td>
+        <td>${cell(bk ? bk.alive : false, bk?.alive ? 'sống' : 'chết')}</td>
+        <td>${cell(!!wk, wk ? 'sống' : 'chết')}</td>
+        <td>${cell(!!ls, ls ? (ls.leader ? '★ leader' : 'dự phòng') : 'chết')}</td>
+        <td>${cell(rd ? rd.alive : false, rd ? (rd.role === 'master' ? '★ master' : 'replica') + (rd.alive ? '' : ' (chết)') : 'chết')}</td>
+        <td>${cell(rq ? rq.running : false, rq?.running ? (qLeader ? '★ leader queue' : 'sống') : 'chết')}</td>
+        <td>${cell(pm ? ['running', 'streaming'].includes(pm.state) : false, pm ? (PG_ROLE[pm.role] || pm.role).replace(/<[^>]+>/g, '') + (['running', 'streaming'].includes(pm.state) ? '' : ` (${pm.state})`) : 'chết')}</td></tr>`;
+    });
+    $('clusterMap').innerHTML = `<thead><tr><th>Máy</th><th>Booking</th><th>Worker</th><th>Listener</th><th>Redis</th><th>RabbitMQ</th><th>PostgreSQL</th></tr></thead><tbody>${rows.join('')}</tbody>`;
+  }
+
+  async function loadMinimap() {
+    const data = await App.api(`/showtimes/${showtimeId}/seats`);
+    $('stLabel').textContent = `${showtimeId} – ${data.showtime.movie.title}`;
+    const box = $('minimap');
+    box.innerHTML = '';
+    box.style.gridTemplateColumns = `repeat(${data.showtime.cols}, 16px)`;
+    seatEls = new Map();
+    const byPos = new Map(data.seats.map((s) => [`${s.rowIndex}:${s.col}`, s]));
+    for (let r = 0; r < data.showtime.rows; r++) {
+      for (let c = 1; c <= data.showtime.cols; c++) {
+        const s = byPos.get(`${r}:${c}`);
+        const el = document.createElement('span');
+        if (!s) { el.className = 'gap'; box.append(el); continue; }
+        el.title = s.label + (s.holder ? ` – người giữ ${s.holder.slice(0, 8)}` : '');
+        seatLabels.set(s.id, s.label);
+        el.className = s.status === 'free' ? '' : s.status === 'mine' ? 'held' : s.status;
+        seatEls.set(s.id, el);
+        box.append(el);
+      }
+    }
+  }
+
+  $('lock').addEventListener('change', async (e) => {
+    await App.api('/admin/lock', { method: 'PUT', body: { enabled: e.target.checked } });
+    log(`khóa phân tán ${e.target.checked ? 'BẬT' : 'TẮT'}`);
+    refresh();
+  });
+  $('saveTtl').addEventListener('click', async () => {
+    try {
+      await App.api('/admin/hold-ttl', { method: 'PUT', body: { seconds: Number($('ttl').value) } });
+      $('ctlMsg').innerHTML = '<div class="msg ok">Đã lưu thời gian giữ ghế (áp dụng cho lượt giữ mới).</div>';
+    } catch (err) { $('ctlMsg').innerHTML = `<div class="msg err">${App.esc(err.message)}</div>`; }
+  });
+  $('fencing').addEventListener('change', async (e) => {
+    await App.api('/admin/fencing', { method: 'PUT', body: { enabled: e.target.checked } });
+    log(`ghim khóa + fencing token ${e.target.checked ? 'BẬT' : 'TẮT'}`);
+    refresh();
+  });
+  $('savePayExtend').addEventListener('click', async () => {
+    try {
+      await App.api('/admin/pay-extend', { method: 'PUT', body: { seconds: Number($('payExtend').value) } });
+      $('ctlMsg').innerHTML = '<div class="msg ok">Đã lưu thời gian gia hạn khi thanh toán.</div>';
+    } catch (err) { $('ctlMsg').innerHTML = `<div class="msg err">${App.esc(err.message)}</div>`; }
+  });
+  $('chaos').addEventListener('click', async () => {
+    try {
+      await App.api('/admin/chaos/crash-after-insert', { method: 'POST' });
+      $('ctlMsg').innerHTML = '<div class="msg warn">Đã cài bẫy: bản Booking nhận đơn thanh toán kế tiếp sẽ sập ngay sau khi ghi đơn. Giờ hãy đặt vé ở tab khác và theo dõi ô "Outbox chưa gửi".</div>';
+    } catch (err) { $('ctlMsg').innerHTML = `<div class="msg err">${App.esc(err.message)}</div>`; }
+  });
+  $('reset').addEventListener('click', async () => {
+    const id = Number($('st').value);
+    if (!confirm(`Xóa toàn bộ vé, đơn và ghế đang giữ của suất ${id}?`)) return;
+    await App.api('/admin/reset', { method: 'POST', body: { showtimeId: id } });
+    $('ctlMsg').innerHTML = `<div class="msg ok">Đã reset suất ${id}.</div>`;
+  });
+  $('st').addEventListener('change', () => {
+    socket.emit('leave_showtime', showtimeId);
+    showtimeId = Number($('st').value);
+    socket.emit('join_showtime', showtimeId);
+    loadMinimap();
+  });
+
+  const socket = App.socket();
+  socket.on('connect', () => { socket.emit('join_showtime', showtimeId); loadMinimap(); });
+  socket.on('hello', ({ server }) => log(`dashboard nối WebSocket tới <span class="srv">${server}</span>`));
+  const setSeats = (ids, cls) => ids.forEach((id) => { const el = seatEls.get(id); if (el) el.className = cls; });
+  let heldBurst = 0;
+  // Khi bắn tải có hàng trăm sự kiện/giây → chỉ ghi 30 dòng đầu mỗi 3 giây cho dễ đọc
+  socket.on('seats_held', (e) => {
+    setSeats(e.seatIds, 'held');
+    if (++heldBurst <= 30) log(`<span class="srv">${e.by}</span> khách <b>${App.esc(String(e.userId).slice(0, 8))}</b> giữ ${labels(e.seatIds)}`);
+    else if (heldBurst === 31) log('<span class="muted">… nhiều sự kiện quá, tạm ẩn bớt</span>');
+  });
+  socket.on('seats_released', (e) => {
+    setSeats(e.seatIds, '');
+    const why = { expired: ' <i>(hết thời gian giữ)</i>', reconcile: ' <i>(quét đối chiếu phát hiện tin bị lỡ)</i>', stale: ' <i>(đơn treo quá lâu)</i>', cancelled: ' <i>(vé bị hủy)</i>' }[e.reason] || '';
+    log(`<span class="srv">${e.by}</span> nhả ${labels(e.seatIds)}${why}`);
+  });
+  socket.on('seats_sold', (e) => { setSeats(e.seatIds, 'sold'); log(`<span class="srv">${e.by}</span> đã bán ${labels(e.seatIds)}`); });
+  socket.on('disconnect', () => log('<span style="color:var(--sold)">mất kết nối WebSocket, đang nối lại…</span>'));
+  socket.on('seats_reset', () => { log('suất chiếu đã được reset'); heldBurst = 0; loadMinimap(); });
+  setInterval(() => { heldBurst = 0; }, 3000);
+
+  refresh();
+  setInterval(refresh, 1000);
+</script>
+</body>
+</html>
